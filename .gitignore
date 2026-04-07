@@ -1,0 +1,7 @@
+gitHelp.json
+ProjectSettings.json
+
+.vs/
+out/
+bin/
+lib/
