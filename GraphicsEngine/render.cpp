@@ -4,13 +4,33 @@
 #include <cstdint>
 #include <optional>
 
+#include <thread> 
+#include <atomic>  
+#include <chrono>
 
-// Podłączamy nasze własne moduły!
 #include "camera.hpp"
 #include "generator.hpp"
 #include "player.hpp"
 #include "world.hpp"
-#include "worldRender.hpp" // <-- Tu jest teraz deklaracja drawWorld(World*)
+#include "worldRender.hpp"
+
+std::atomic<int64_t> sharedPlayerCX(0);
+std::atomic<int64_t> sharedPlayerCZ(0);
+std::atomic<bool> isGameRunning(true);
+
+void terrainWorker(World* world, int renderDistance, int seed) {
+    while (isGameRunning) {
+        // Pobierz aktualną pozycję od głównego wątku
+        int64_t pCX = sharedPlayerCX.load();
+        int64_t pCZ = sharedPlayerCZ.load();
+
+        // Generuj teren (zapisuj/odczytuj z dysku w tle!)
+        TerrainGenerator::generateFlatWorld(world, pCX, pCZ, renderDistance, seed);
+
+        // Odpocznij przez 50 milisekund, żeby nie spalić procesora (20 "tyknięć" na sekundę)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
 
 int main() {
     int64_t playerCX, playerCZ;
@@ -18,7 +38,7 @@ int main() {
     sf::ContextSettings settings;
     settings.depthBits = 24;
     sf::RenderWindow window(sf::VideoMode({1600, 900}), "Lepszy Minecraft - Bez Tekstur!");
-    // window.setFramerateLimit(60);
+    window.setFramerateLimit(120);
     window.setMouseCursorVisible(false);
     
     // Konfiguracja kursora
@@ -34,15 +54,15 @@ int main() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    // --- LOGIKA ŚWIATA (Na pozycji X=0, Y=1, Z=5) ---
-    World myWorld;
-    // Generujemy płaski świat o promieniu 3 chunków (Siatka 7x7, czyli 112x112 bloków)
-
     Player player(0.0f, 68.0f, 0.0f);
-    int renderDistance = 4;
-    
+    int renderDistance = 8;
+
+    World myWorld;
+    int seed = 8236;
+
+    std::thread workerThread(terrainWorker, &myWorld, renderDistance, seed);
+
     while (window.isOpen()) {
-        // --- EVENT POLLING (Poprawiony pod SFML 3.0) ---
         while (const std::optional<sf::Event> event = window.pollEvent()) {
             if (event->is<sf::Event::Closed>()) {
                 window.close();
@@ -54,16 +74,16 @@ int main() {
             }
         }
 
-        // --- 1. LOGIKA GRY ---
+        // --- 1. KAMERA ---
         sf::Vector2i mousePos = sf::Mouse::getPosition(window);
         player.camera.updateMouseLook(mousePos, center);
         sf::Mouse::setPosition(center, window);         
         player.camera.updateMovement();
 
-        playerCX = player.getChunkX();
-        playerCZ = player.getChunkZ();
+        sharedPlayerCX.store(player.getChunkX());
+        sharedPlayerCZ.store(player.getChunkZ());
 
-        TerrainGenerator::generateFlatWorld(&myWorld, playerCX, playerCZ, renderDistance);
+ 
 
         // --- 2. RENDEROWANIE ---
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -73,9 +93,15 @@ int main() {
         player.camera.apply();
         // --- RYSUJEMY CAŁY ŚWIAT! ---
         // Zauważ, że przekazujemy wskaźnik do naszego świata!
-        drawWorld(&myWorld, playerCX, playerCZ, renderDistance);
+        drawWorld(&myWorld, player.getChunkX(), player.getChunkZ(), renderDistance);
 
         window.display();
+    }
+
+    // --- ZAMYKANIE GRY ---
+    isGameRunning.store(false);
+    if (workerThread.joinable()) {
+        workerThread.join(); 
     }
 
     return 0;

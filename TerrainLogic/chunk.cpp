@@ -2,10 +2,12 @@
 #include <SFML/Graphics/Color.hpp>
 #include <algorithm>
 #include <cstdint>
-
+#include <fstream>
+#include <filesystem>
 
 #include "chunk.hpp"
 #include "worldRender.hpp"
+#include "world.hpp"
 
 Chunk::Chunk(int64_t x, int64_t y, int64_t z) : chunkX(x), chunkY(y), chunkZ(z) {
     isAllAir = true;
@@ -72,102 +74,150 @@ uint8_t Chunk::getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) {
     return blocksArray[localx + (localz * 16) + (localy * 256)];
 }
 
-void Chunk::buildMesh() {
+void Chunk::buildMesh(World* world) {
     mesh.clear();
     if (isAllAir || blocksArray == nullptr) {
         dirty = false;
         return;
     }
 
+    // POBIERAMY SĄSIADÓW RAZ (Ogromna oszczędność procesora)
+    Chunk* neighborYP = world->getChunkSafe(chunkX, chunkY + 1, chunkZ);
+    Chunk* neighborYM = world->getChunkSafe(chunkX, chunkY - 1, chunkZ);
+    Chunk* neighborZP = world->getChunkSafe(chunkX, chunkY, chunkZ + 1);
+    Chunk* neighborZM = world->getChunkSafe(chunkX, chunkY, chunkZ - 1);
+    Chunk* neighborXP = world->getChunkSafe(chunkX + 1, chunkY, chunkZ);
+    Chunk* neighborXM = world->getChunkSafe(chunkX - 1, chunkY, chunkZ);
+
     for (int x = 0; x < 16; ++x) {
         for (int y = 0; y < 16; ++y) {
             for (int z = 0; z < 16; ++z) {
-                
-                uint8_t blockId = getBlockId(x, y, z);
-                if (blockId == 0)
-                    continue; // Ignorujemy powietrze
 
-                // Pobieramy bazowy kolor bloku
+                uint8_t blockId = getBlockId(x, y, z);
+                if (blockId == 0) continue;
+
                 sf::Color baseColor = getBlockColor(blockId);
                 float gx = x, gy = y, gz = z;
 
                 // --- GÓRNA ŚCIANKA (+Y) ---
-                if (y == 15 || getBlockId(x, y + 1, z) == 0) {
-                    // Jasny kolor (światło pada z góry)
-                    uint8_t r = std::min(255, baseColor.r + 20);
-                    uint8_t g = std::min(255, baseColor.g + 20);
-                    uint8_t b = std::min(255, baseColor.b + 20);
+                bool drawTop = false;
+                if (y == 15) drawTop = (neighborYP == nullptr || neighborYP->getBlockId(x, 0, z) == 0);
+                else         drawTop = (getBlockId(x, y + 1, z) == 0);
 
-                    mesh.push_back({gx, gy + 1, gz + 1, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz + 1, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz, r, g, b});
-                    mesh.push_back({gx, gy + 1, gz, r, g, b});
+                if (drawTop) {
+                    uint8_t r = std::min(255, baseColor.r + 20); uint8_t g = std::min(255, baseColor.g + 20); uint8_t b = std::min(255, baseColor.b + 20);
+                    mesh.push_back({ gx, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b });
+                    mesh.push_back({ gx + 1, gy + 1, gz, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
                 }
 
                 // --- DOLNA ŚCIANKA (-Y) ---
-                if (y == 0 || getBlockId(x, y - 1, z) == 0) {
-                    // Bardzo ciemny kolor (cień pod blokiem)
-                    uint8_t r = baseColor.r * 0.5f;
-                    uint8_t g = baseColor.g * 0.5f;
-                    uint8_t b = baseColor.b * 0.5f;
+                bool drawBottom = false;
+                if (y == 0) drawBottom = (neighborYM == nullptr || neighborYM->getBlockId(x, 15, z) == 0);
+                else        drawBottom = (getBlockId(x, y - 1, z) == 0);
 
-                    mesh.push_back({gx, gy, gz, r, g, b});
-                    mesh.push_back({gx + 1, gy, gz, r, g, b});
-                    mesh.push_back({gx + 1, gy, gz + 1, r, g, b});
-                    mesh.push_back({gx, gy, gz + 1, r, g, b});
+                if (drawBottom) {
+                    uint8_t r = baseColor.r * 0.5f; uint8_t g = baseColor.g * 0.5f; uint8_t b = baseColor.b * 0.5f;
+                    mesh.push_back({ gx, gy, gz, r, g, b }); mesh.push_back({ gx + 1, gy, gz, r, g, b });
+                    mesh.push_back({ gx + 1, gy, gz + 1, r, g, b }); mesh.push_back({ gx, gy, gz + 1, r, g, b });
                 }
 
                 // --- PRZEDNIA ŚCIANKA (+Z) ---
-                if (z == 15 || getBlockId(x, y, z + 1) == 0) {
-                    // Średni kolor boczny
-                    uint8_t r = baseColor.r * 0.8f;
-                    uint8_t g = baseColor.g * 0.8f;
-                    uint8_t b = baseColor.b * 0.8f;
+                bool drawFront = false;
+                if (z == 15) drawFront = (neighborZP == nullptr || neighborZP->getBlockId(x, y, 0) == 0);
+                else         drawFront = (getBlockId(x, y, z + 1) == 0);
 
-                    mesh.push_back({gx, gy, gz + 1, r, g, b});
-                    mesh.push_back({gx + 1, gy, gz + 1, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz + 1, r, g, b});
-                    mesh.push_back({gx, gy + 1, gz + 1, r, g, b});
+                if (drawFront) {
+                    uint8_t r = baseColor.r * 0.8f; uint8_t g = baseColor.g * 0.8f; uint8_t b = baseColor.b * 0.8f;
+                    mesh.push_back({ gx, gy, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy, gz + 1, r, g, b });
+                    mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz + 1, r, g, b });
                 }
 
                 // --- TYLNA ŚCIANKA (-Z) ---
-                if (z == 0 || getBlockId(x, y, z - 1) == 0) {
-                    uint8_t r = baseColor.r * 0.8f;
-                    uint8_t g = baseColor.g * 0.8f;
-                    uint8_t b = baseColor.b * 0.8f;
+                bool drawBack = false;
+                if (z == 0) drawBack = (neighborZM == nullptr || neighborZM->getBlockId(x, y, 15) == 0);
+                else        drawBack = (getBlockId(x, y, z - 1) == 0);
 
-                    mesh.push_back({gx + 1, gy, gz, r, g, b});
-                    mesh.push_back({gx, gy, gz, r, g, b});
-                    mesh.push_back({gx, gy + 1, gz, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz, r, g, b});
+                if (drawBack) {
+                    uint8_t r = baseColor.r * 0.8f; uint8_t g = baseColor.g * 0.8f; uint8_t b = baseColor.b * 0.8f;
+                    mesh.push_back({ gx + 1, gy, gz, r, g, b }); mesh.push_back({ gx, gy, gz, r, g, b });
+                    mesh.push_back({ gx, gy + 1, gz, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz, r, g, b });
                 }
 
                 // --- LEWA ŚCIANKA (-X) ---
-                if (x == 0 || getBlockId(x - 1, y, z) == 0) {
-                    // Lekko inny odcień dla boku, by uwydatnić krawędzie
-                    uint8_t r = baseColor.r * 0.7f;
-                    uint8_t g = baseColor.g * 0.7f;
-                    uint8_t b = baseColor.b * 0.7f;
+                bool drawLeft = false;
+                if (x == 0) drawLeft = (neighborXM == nullptr || neighborXM->getBlockId(15, y, z) == 0);
+                else        drawLeft = (getBlockId(x - 1, y, z) == 0);
 
-                    mesh.push_back({gx, gy, gz, r, g, b});
-                    mesh.push_back({gx, gy, gz + 1, r, g, b});
-                    mesh.push_back({gx, gy + 1, gz + 1, r, g, b});
-                    mesh.push_back({gx, gy + 1, gz, r, g, b});
+                if (drawLeft) {
+                    uint8_t r = baseColor.r * 0.7f; uint8_t g = baseColor.g * 0.7f; uint8_t b = baseColor.b * 0.7f;
+                    mesh.push_back({ gx, gy, gz, r, g, b }); mesh.push_back({ gx, gy, gz + 1, r, g, b });
+                    mesh.push_back({ gx, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
                 }
 
                 // --- PRAWA ŚCIANKA (+X) ---
-                if (x == 15 || getBlockId(x + 1, y, z) == 0) {
-                    uint8_t r = baseColor.r * 0.7f;
-                    uint8_t g = baseColor.g * 0.7f;
-                    uint8_t b = baseColor.b * 0.7f;
+                bool drawRight = false;
+                if (x == 15) drawRight = (neighborXP == nullptr || neighborXP->getBlockId(0, y, z) == 0);
+                else         drawRight = (getBlockId(x + 1, y, z) == 0);
 
-                    mesh.push_back({gx + 1, gy, gz + 1, r, g, b});
-                    mesh.push_back({gx + 1, gy, gz, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz, r, g, b});
-                    mesh.push_back({gx + 1, gy + 1, gz + 1, r, g, b});
+                if (drawRight) {
+                    uint8_t r = baseColor.r * 0.7f; uint8_t g = baseColor.g * 0.7f; uint8_t b = baseColor.b * 0.7f;
+                    mesh.push_back({ gx + 1, gy, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy, gz, r, g, b });
+                    mesh.push_back({ gx + 1, gy + 1, gz, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b });
                 }
             }
         }
     }
     dirty = false;
+}
+
+void Chunk::saveToFile(const std::string& saveFolder) {
+    // Upewniamy się, że folder istnieje
+    std::filesystem::create_directories(saveFolder);
+
+    // Nazwa pliku np. "chunk_1_0_-2.bin"
+    std::string filename = saveFolder + "/chunk_" + std::to_string(chunkX) + "_"
+        + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
+
+    std::ofstream out(filename, std::ios::binary);
+    if (!out) return;
+
+    // Zapisujemy najpierw informację, czy chunk jest tylko powietrzem
+    out.write(reinterpret_cast<const char*>(&isAllAir), sizeof(bool));
+
+    // Jeśli nie jest powietrzem, zrzucamy całą tablicę bloków (4096 bajtów)
+    if (!isAllAir && blocksArray != nullptr) {
+        out.write(reinterpret_cast<const char*>(blocksArray), 4096);
+    }
+    out.close();
+}
+
+bool Chunk::loadFromFile(const std::string& saveFolder) {
+    std::string filename = saveFolder + "/chunk_" + std::to_string(chunkX) + "_"
+        + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
+
+    std::ifstream in(filename, std::ios::binary);
+    if (!in) return false; // Plik nie istnieje - trzeba wygenerować teren!
+
+    in.read(reinterpret_cast<char*>(&isAllAir), sizeof(bool));
+
+    if (!isAllAir) {
+        if (blocksArray == nullptr) blocksArray = new uint8_t[4096];
+        in.read(reinterpret_cast<char*>(blocksArray), 4096);
+        // Przeliczamy ile jest bloków (do zmiennej nonAirBlockCount)
+        nonAirBlockCount = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (blocksArray[i] != 0) nonAirBlockCount++;
+        }
+    }
+    else {
+        if (blocksArray != nullptr) {
+            delete[] blocksArray;
+            blocksArray = nullptr;
+        }
+        nonAirBlockCount = 0;
+    }
+
+    in.close();
+    dirty = true; 
+    return true;
 }

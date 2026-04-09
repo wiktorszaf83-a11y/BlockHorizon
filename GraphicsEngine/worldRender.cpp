@@ -5,6 +5,7 @@
 #include <SFML/OpenGL.hpp>
 #include <SFML/Graphics/Color.hpp>
 #include <cstddef>
+#include "frustum.hpp"
 
 // Funkcja przypisująca kolory do Twoich ID bloków z BlockRegistry
 sf::Color getBlockColor(uint8_t blockId) {
@@ -32,32 +33,50 @@ sf::Color getBlockColor(uint8_t blockId) {
 
 
 void drawWorld(World* world, int64_t playerCX, int64_t playerCZ, int renderDistance) {
-    if (world == nullptr)
-        return;
+    if (world == nullptr) return;
 
-    // Przeszukujemy te same chunki, które wygenerował Twój TerrainGenerator
-    for (int cx = playerCX - renderDistance; cx <= playerCX + renderDistance; ++cx) {
-        for (int cz = playerCZ - renderDistance; cz <= playerCZ + renderDistance; ++cz) {
-            for (int cy = -1; cy < 3; ++cy) {
-                Chunk* chunk = world->getChunk(cx, cy, cz);
-                if (chunk == nullptr || chunk->getIsAllAir())
-                    continue;
+    // 1. OBLICZAMY CO WIDZI KAMERA W TEJ KLATCE
+    Frustum cameraFrustum;
+    cameraFrustum.calculateFrustum();
 
-                if (chunk->isDirty())
-                    chunk->buildMesh();
+    // 2. TWORZYMY ZMIENNĄ DO STATYSTYK (Żebyś widział różnicę)
+    int chunksDrawn = 0;
 
-                const auto& mesh = chunk->getMesh();
-                if (mesh.empty())
-                    continue;
+    for (int64_t cx = playerCX - renderDistance; cx <= playerCX + renderDistance; ++cx) {
+        for (int64_t cz = playerCZ - renderDistance; cz <= playerCZ + renderDistance; ++cz) {
+            for (int cy = -1; cy < 6; ++cy) {
+
+                // --- FRUSTUM CULLING (Magia optymalizacji!) ---
+                // Obliczamy środek aktualnego chunka
+                float chunkCenterX = (cx * 16.0f) + 8.0f;
+                float chunkCenterY = (cy * 16.0f) + 8.0f;
+                float chunkCenterZ = (cz * 16.0f) + 8.0f;
+
+                // Promień chunka to ~13.85f
+                if (!cameraFrustum.isSphereInFrustum(chunkCenterX, chunkCenterY, chunkCenterZ, 13.85f)) {
+                    continue; // Chunk jest za nami lub daleko z boku - pomijamy CAŁE rysowanie!
+                }
+
+                Chunk* currentChunk = world->getChunkSafe(cx, cy, cz);
+                if (currentChunk == nullptr || currentChunk->getIsAllAir()) continue;
+
+                if (currentChunk->isDirty()) {
+                    currentChunk->buildMesh(world);
+                }
+
+                const std::vector<Vertex>& mesh = currentChunk->getMesh();
+                if (mesh.empty()) continue;
+
+                chunksDrawn++; // Liczymy, ile chunków faktycznie trafia na ekran
 
                 glPushMatrix();
-                glTranslatef(cx * 16, cy * 16, cz * 16);
+                glTranslatef(cx * 16.0f, cy * 16.0f, cz * 16.0f);
 
                 glBegin(GL_QUADS);
                 for (size_t i = 0; i < mesh.size(); ++i) {
-                    const Vertex& vertex = mesh[i];
-                    glColor3ub(vertex.r, vertex.g, vertex.b);
-                    glVertex3f(vertex.x, vertex.y, vertex.z);
+                    const Vertex& v = mesh[i];
+                    glColor3ub(v.r, v.g, v.b);
+                    glVertex3f(v.x, v.y, v.z);
                 }
                 glEnd();
 
@@ -65,4 +84,5 @@ void drawWorld(World* world, int64_t playerCX, int64_t playerCZ, int renderDista
             }
         }
     }
+    Opcjonalnie: printf("Narysowano %d chunkow\n", chunksDrawn);
 }

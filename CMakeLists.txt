@@ -20,7 +20,7 @@ set(SOURCES
     TerrainLogic/player.cpp
 )
 
-add_executable(BlockHorizon ${SOURCES})
+add_executable(BlockHorizon ${SOURCES} "GraphicsEngine/frustum.cpp")
 
 target_include_directories(BlockHorizon PRIVATE 
     "C:/Dev/SFML-3.0.2/include"

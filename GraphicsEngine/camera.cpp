@@ -9,7 +9,7 @@ const float PI = 3.14159265f;
 Camera::Camera(float startX, float startY, float startZ) {
     x = startX; y = startY; z = startZ;
     pitch = 0.0f; yaw = 0.0f;
-    speed = 0.15f;
+    speed = 1.0f;
 }
 
 void Camera::updateMouseLook(const sf::Vector2i& mousePos, const sf::Vector2i& center) {

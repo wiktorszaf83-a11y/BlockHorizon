@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <mutex>
+
+#include "chunk.hpp"
 
 class Chunk;
 
@@ -20,6 +23,7 @@ struct ChunkPosHash {
 class World {
     private:
         std::unordered_map<ChunkPos, Chunk*, ChunkPosHash> chunks;
+        mutable std::mutex chunkMutex;
 
     public:
         ~World();
@@ -28,6 +32,9 @@ class World {
         void setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, Chunk* newchunk);
 
         uint8_t getBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ);
-    void setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, uint8_t newBlockId);
+        void setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, uint8_t newBlockId);
         bool hasChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
+        Chunk* getChunkSafe(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
+
+        void buildMesh(World* world);
 };

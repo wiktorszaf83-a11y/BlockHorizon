@@ -5,7 +5,7 @@ class World;
 
 class TerrainGenerator {
     public:
-        static void generateFlatWorld(World* world, int64_t playerChunkX, int64_t playerChunkZ, int renderDistance);
+        static void generateFlatWorld(World* world, int64_t playerChunkX, int64_t playerChunkZ, int renderDistance, int seed);
         
         
 };
