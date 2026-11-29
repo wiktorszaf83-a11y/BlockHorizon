@@ -21,11 +21,14 @@ cmake -S . -B build
 cmake --build build --config Debug
 ```
 
-Run `build/Debug/BlockHorizon.exe` from the directory where you want the
-`saves/world1` world data to be stored. Use WASD to walk, Space to jump, and
-Left Shift to sprint. Hold and drag the right mouse button to look; press F to
-toggle the free-fly debug camera and Escape to exit. The cursor stays visible
-and unconfined; the normal title bar includes the window controls, including
+Run `build/Debug/BlockHorizon.exe` from the directory where you want saves
+stored. The main menu lets you create a seeded world or load an existing one;
+world data is written to `BlockHorizon/saves/<world_name>/`. Use WASD to walk,
+Space to jump, and Left Shift to sprint. Hold and drag the right mouse button
+to look, press F to toggle the free-fly debug camera, and press Escape to open
+the pause menu. The pause menu can resume or save and return to the main menu;
+closing the window during gameplay also saves. The cursor stays visible and
+unconfined; the normal title bar includes the window controls, including
 minimize.
 
 ## World generation
@@ -34,8 +37,9 @@ The seeded generator streams chunks radially around the player, generating up to
 three chunks per update and scheduling at most three mesh builds per rendered
 frame. Domain-warped Perlin FBM drives varied terrain, biomes, ores, caves, and
 rivers; trees and villages are placed deterministically across chunk borders.
-Chunks outside the active circular radius are unloaded, and generated chunks
-are saved under `saves/world1`.
+Chunks outside the active circular radius are unloaded and stored as voxel
+arrays in each world's `chunks` directory. World metadata and the player/camera
+state are stored in `world.dat` and `world.meta`.
 
 The renderer creates a Vulkan instance, Win32 surface, device, swapchain,
 depth attachments, graphics pipeline, and per-frame command/synchronization

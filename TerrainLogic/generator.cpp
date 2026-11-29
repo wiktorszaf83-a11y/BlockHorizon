@@ -443,10 +443,16 @@ void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
 }
 
 void TerrainGenerator::generateFlatWorld(
-    World* world, int64_t playerChunkX, int64_t playerChunkZ, int renderDistance, int64_t seed)
+    World* world,
+    int64_t playerChunkX,
+    int64_t playerChunkZ,
+    int renderDistance,
+    int64_t seed,
+    const std::filesystem::path& chunkSaveDirectory)
 {
     if (world == nullptr || renderDistance < 0) return;
-    world->unloadChunksOutsideRadius(playerChunkX, playerChunkZ, renderDistance);
+    std::filesystem::create_directories(chunkSaveDirectory);
+    world->unloadChunksOutsideRadius(playerChunkX, playerChunkZ, renderDistance, chunkSaveDirectory);
 
     struct PendingColumn {
         int64_t x;
@@ -476,9 +482,9 @@ void TerrainGenerator::generateFlatWorld(
         for (int chunkY : verticalPriority) {
             if (world->hasChunk(column.x, chunkY, column.z)) continue;
             auto chunk = std::make_shared<Chunk>(column.x, chunkY, column.z);
-            if (!chunk->loadFromFile("saves/world1")) {
+            if (!chunk->loadFromFile(chunkSaveDirectory)) {
                 generateChunk(*chunk, column.x, chunkY, column.z, seed);
-                chunk->saveToFile("saves/world1");
+                chunk->saveToFile(chunkSaveDirectory);
             }
             world->setChunk(column.x, chunkY, column.z, std::move(chunk));
             if (++generated >= kChunksPerUpdate) return;

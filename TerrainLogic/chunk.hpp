@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <vector>
 #include <string>
+#include <filesystem>
 
 struct Vertex {
     float x, y, z;
@@ -33,8 +34,8 @@ class Chunk {
         Chunk(int64_t x, int64_t y, int64_t z);
         Chunk(int64_t x, int64_t y, int64_t z, uint16_t noAirBlocksCount, uint8_t blocksIn[4096]);
             ~Chunk();
-        void saveToFile(const std::string& saveFolder);
-        bool loadFromFile(const std::string& saveFolder);
+        void saveToFile(const std::filesystem::path& saveFolder) const;
+        bool loadFromFile(const std::filesystem::path& saveFolder);
         
         bool getIsAllAir() const;
 

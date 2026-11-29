@@ -18,6 +18,8 @@ public:
 
     void update(World& world, float deltaTime);
     void setPosition(float x, float feetY, float z);
+    void setPose(float x, float feetY, float z, float yaw, float pitch);
+    float getFeetY() const;
     void toggleFreeFly();
 
     int64_t getChunkX() const;

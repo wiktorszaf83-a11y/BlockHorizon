@@ -35,6 +35,18 @@ void Player::setPosition(float x, float feetY, float z)
     isGrounded = false;
 }
 
+void Player::setPose(float x, float feetY, float z, float yaw, float pitch)
+{
+    setPosition(x, feetY, z);
+    camera.yaw = yaw;
+    camera.pitch = std::clamp(pitch, -89.0f, 89.0f);
+}
+
+float Player::getFeetY() const
+{
+    return camera.y - EyeHeight;
+}
+
 void Player::toggleFreeFly()
 {
     freeFly = !freeFly;

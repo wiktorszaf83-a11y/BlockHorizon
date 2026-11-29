@@ -304,56 +304,50 @@ void Chunk::buildMesh(World* world, int lod) {
     }
 }
 
-void Chunk::saveToFile(const std::string& saveFolder) {
-    // Ensure the save directory exists.
+void Chunk::saveToFile(const std::filesystem::path& saveFolder) const {
     std::filesystem::create_directories(saveFolder);
+    const std::filesystem::path filename = saveFolder /
+        ("c_" + std::to_string(chunkX) + "_" + std::to_string(chunkY) + "_" +
+            std::to_string(chunkZ) + ".bin");
 
-    // Name files with their chunk coordinates.
-    std::string filename = saveFolder + "/chunk_" + std::to_string(chunkX) + "_"
-        + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
-
-    std::ofstream out(filename, std::ios::binary);
-    if (!out) return;
+    std::ofstream out(filename, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Unable to create chunk save: " + filename.string());
 
     std::shared_lock<std::shared_mutex> lock(blocksMutex);
-    // Store whether the chunk contains only air.
-    out.write(reinterpret_cast<const char*>(&isAllAir), sizeof(bool));
-
-    // Write the block data for non-empty chunks.
-    if (!isAllAir && blocksArray != nullptr) {
-        out.write(reinterpret_cast<const char*>(blocksArray), 4096);
-    }
-    out.close();
+    std::array<uint8_t, 4096> airBlocks{};
+    const uint8_t* data = !isAllAir && blocksArray != nullptr ? blocksArray : airBlocks.data();
+    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(airBlocks.size()));
+    if (!out) throw std::runtime_error("Unable to write chunk save: " + filename.string());
 }
 
-bool Chunk::loadFromFile(const std::string& saveFolder) {
-    std::string filename = saveFolder + "/chunk_" + std::to_string(chunkX) + "_"
-        + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
+bool Chunk::loadFromFile(const std::filesystem::path& saveFolder) {
+    const std::filesystem::path filename = saveFolder /
+        ("c_" + std::to_string(chunkX) + "_" + std::to_string(chunkY) + "_" +
+            std::to_string(chunkZ) + ".bin");
 
     std::ifstream in(filename, std::ios::binary);
     if (!in) return false;
 
+    std::array<uint8_t, 4096> loadedBlocks{};
+    in.read(reinterpret_cast<char*>(loadedBlocks.data()), static_cast<std::streamsize>(loadedBlocks.size()));
+    if (!in || in.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("Chunk save has an invalid size: " + filename.string());
+    }
+
     std::unique_lock<std::shared_mutex> lock(blocksMutex);
-    in.read(reinterpret_cast<char*>(&isAllAir), sizeof(bool));
-
-    if (!isAllAir) {
-        if (blocksArray == nullptr) blocksArray = new uint8_t[4096];
-        in.read(reinterpret_cast<char*>(blocksArray), 4096);
-        // Recount the non-air blocks.
-        nonAirBlockCount = 0;
-        for (int i = 0; i < 4096; i++) {
-            if (blocksArray[i] != 0) nonAirBlockCount++;
-        }
+    nonAirBlockCount = 0;
+    for (uint8_t block : loadedBlocks) {
+        if (block != 0) ++nonAirBlockCount;
     }
-    else {
-        if (blocksArray != nullptr) {
-            delete[] blocksArray;
-            blocksArray = nullptr;
-        }
-        nonAirBlockCount = 0;
+    if (nonAirBlockCount == 0) {
+        delete[] blocksArray;
+        blocksArray = nullptr;
+        isAllAir = true;
+    } else {
+        if (blocksArray == nullptr) blocksArray = new uint8_t[loadedBlocks.size()];
+        std::copy(loadedBlocks.begin(), loadedBlocks.end(), blocksArray);
+        isAllAir = false;
     }
-
-    in.close();
     setDirty(true);
     return true;
 }

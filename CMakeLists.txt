@@ -88,6 +88,8 @@ target_link_libraries(BlockHorizon PRIVATE
 set(SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/ui.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/ui.frag"
 )
 
 set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")

@@ -4,8 +4,10 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <mutex>
@@ -24,6 +26,17 @@ struct ChunkPosHash {
     std::size_t operator()(const ChunkPos& pos) const {
         return std::hash<int64_t>{}(pos.x) ^ (std::hash<int64_t>{}(pos.y) << 1) ^ (std::hash<int64_t>{}(pos.z) << 2);
     }
+};
+
+struct WorldSaveMetadata {
+    std::string name;
+    int64_t seed = 0;
+    float playerX = 0.0f;
+    float playerY = 0.0f;
+    float playerZ = 0.0f;
+    float cameraYaw = 0.0f;
+    float cameraPitch = 0.0f;
+    std::string timestamp;
 };
 
 class World {
@@ -46,10 +59,16 @@ class World {
         std::shared_ptr<Chunk> getChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ);
         std::shared_ptr<Chunk> getChunkShared(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
         void setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared_ptr<Chunk> newChunk);
-        void unloadChunksOutsideRadius(int64_t centerX, int64_t centerZ, int radius);
+        void unloadChunksOutsideRadius(
+            int64_t centerX,
+            int64_t centerZ,
+            int radius,
+            const std::filesystem::path& chunkSaveDirectory);
         size_t getChunkCount() const;
         bool requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod);
         void rethrowMeshWorkerError();
+        void save(const std::filesystem::path& directory, const WorldSaveMetadata& metadata) const;
+        static WorldSaveMetadata loadMetadata(const std::filesystem::path& directory);
 
         uint8_t getBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ) const;
         bool isBlockSolidAt(int64_t globalX, int64_t globalY, int64_t globalZ) const;
