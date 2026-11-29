@@ -22,9 +22,16 @@ cmake --build build --config Debug
 ```
 
 Run `build/Debug/BlockHorizon.exe` from the directory where you want the
-`saves/world1` world data to be stored. Use WASD to move, the mouse to look,
-Space/Shift to move vertically, and Escape to exit.
+`saves/world1` world data to be stored. Use WASD to move, hold and drag the
+right mouse button to look, Space/Shift to move vertically, and Escape to
+exit. The cursor stays visible and unconfined; the normal title bar includes
+the window controls, including minimize.
 
 The renderer creates a Vulkan instance, Win32 surface, device, swapchain,
 depth attachments, graphics pipeline, and per-frame command/synchronization
 resources. Swapchain resources are recreated when the window size changes.
+Chunk meshes are built asynchronously at three distance-based detail levels.
+The renderer uses frustum and temporal GPU occlusion culling, front-to-back
+chunk ordering, depth testing, and neighbor-face removal. The window title
+periodically reports FPS, visible/total chunks, draw calls, and rendered
+vertices.

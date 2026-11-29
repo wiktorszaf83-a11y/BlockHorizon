@@ -13,16 +13,28 @@ struct ChunkDrawRange {
     float offsetX;
     float offsetY;
     float offsetZ;
+    int64_t chunkX;
+    int64_t chunkY;
+    int64_t chunkZ;
+};
+
+struct WorldRenderStats {
+    size_t visibleChunks = 0;
+    size_t totalChunks = 0;
+    size_t drawCalls = 0;
+    size_t renderedVertices = 0;
 };
 
 void collectWorldMeshes(
     World* world,
     int64_t playerChunkX,
     int64_t playerChunkZ,
+    float cameraY,
     int renderDistance,
     const Matrix4& viewProjection,
     std::vector<Vertex>& vertices,
-    std::vector<ChunkDrawRange>& ranges);
+    std::vector<ChunkDrawRange>& ranges,
+    WorldRenderStats& stats);
 
 struct BlockColor {
     uint8_t r;

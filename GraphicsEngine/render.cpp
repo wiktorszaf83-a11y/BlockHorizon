@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -17,6 +19,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "camera.hpp"
@@ -85,6 +88,9 @@ struct FrameData {
     VkDeviceMemory vertexMemory = VK_NULL_HANDLE;
     void* mappedVertices = nullptr;
     VkDeviceSize vertexCapacity = 0;
+    VkQueryPool occlusionQueries = VK_NULL_HANDLE;
+    uint32_t queryCapacity = 0;
+    std::vector<ChunkPos> queriedChunks;
 };
 
 struct PushConstants {
@@ -142,6 +148,7 @@ struct VulkanRenderer::Impl {
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline graphicsPipeline = VK_NULL_HANDLE;
+    VkPipeline occlusionPipeline = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<FrameData, FramesInFlight> frames{};
@@ -151,6 +158,15 @@ struct VulkanRenderer::Impl {
     uint32_t requestedHeight = 0;
     HWND window = nullptr;
     bool debugUtilsEnabled = false;
+    std::unordered_map<ChunkPos, bool, ChunkPosHash> occlusionResults;
+    std::chrono::steady_clock::time_point fpsWindowStart = std::chrono::steady_clock::now();
+    uint32_t fpsWindowFrames = 0;
+    float lastCameraX = 0.0f;
+    float lastCameraY = 0.0f;
+    float lastCameraZ = 0.0f;
+    float lastCameraPitch = 0.0f;
+    float lastCameraYaw = 0.0f;
+    bool hasLastCamera = false;
 
     ~Impl() {
         cleanup();
@@ -733,9 +749,16 @@ struct VulkanRenderer::Impl {
 
         const VkResult pipelineResult = vkCreateGraphicsPipelines(
             device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &graphicsPipeline);
+        depthStencil.depthWriteEnable = VK_FALSE;
+        colorBlendAttachment.colorWriteMask = 0;
+        const VkResult occlusionPipelineResult = pipelineResult == VK_SUCCESS ?
+            vkCreateGraphicsPipelines(
+                device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &occlusionPipeline) :
+            pipelineResult;
         vkDestroyShaderModule(device, fragmentShader, nullptr);
         vkDestroyShaderModule(device, vertexShader, nullptr);
         checkVk(pipelineResult, "Creating Vulkan graphics pipeline");
+        checkVk(occlusionPipelineResult, "Creating Vulkan occlusion-query pipeline");
     }
 
     void createDepthResources() {
@@ -798,6 +821,10 @@ struct VulkanRenderer::Impl {
         if (graphicsPipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, graphicsPipeline, nullptr);
             graphicsPipeline = VK_NULL_HANDLE;
+        }
+        if (occlusionPipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device, occlusionPipeline, nullptr);
+            occlusionPipeline = VK_NULL_HANDLE;
         }
         if (pipelineLayout != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -881,6 +908,10 @@ struct VulkanRenderer::Impl {
                 vkFreeMemory(device, frame.vertexMemory, nullptr);
                 frame.vertexMemory = VK_NULL_HANDLE;
             }
+            if (frame.occlusionQueries != VK_NULL_HANDLE) {
+                vkDestroyQueryPool(device, frame.occlusionQueries, nullptr);
+                frame.occlusionQueries = VK_NULL_HANDLE;
+            }
             if (frame.imageAvailable != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device, frame.imageAvailable, nullptr);
                 frame.imageAvailable = VK_NULL_HANDLE;
@@ -895,7 +926,84 @@ struct VulkanRenderer::Impl {
             }
             frame.commandBuffer = VK_NULL_HANDLE;
             frame.vertexCapacity = 0;
+            frame.queryCapacity = 0;
+            frame.queriedChunks.clear();
         }
+    }
+
+    void ensureOcclusionQueries(FrameData& frame, uint32_t queryCount) {
+        if (queryCount <= frame.queryCapacity) return;
+        if (frame.occlusionQueries != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(device, frame.occlusionQueries, nullptr);
+            frame.occlusionQueries = VK_NULL_HANDLE;
+        }
+
+        VkQueryPoolCreateInfo queryPoolInfo{};
+        queryPoolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        queryPoolInfo.queryType = VK_QUERY_TYPE_OCCLUSION;
+        queryPoolInfo.queryCount = queryCount;
+        checkVk(vkCreateQueryPool(device, &queryPoolInfo, nullptr, &frame.occlusionQueries),
+            "Creating chunk occlusion-query pool");
+        frame.queryCapacity = queryCount;
+    }
+
+    void consumeOcclusionQueries(FrameData& frame) {
+        if (frame.queriedChunks.empty()) return;
+        std::vector<uint64_t> sampleCounts(frame.queriedChunks.size());
+        checkVk(vkGetQueryPoolResults(
+            device,
+            frame.occlusionQueries,
+            0,
+            static_cast<uint32_t>(sampleCounts.size()),
+            sampleCounts.size() * sizeof(uint64_t),
+            sampleCounts.data(),
+            sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+            "Reading chunk occlusion-query results");
+        for (size_t index = 0; index < sampleCounts.size(); ++index) {
+            occlusionResults[frame.queriedChunks[index]] = sampleCounts[index] == 0;
+        }
+    }
+
+    void updateCameraOcclusionState(const Camera& camera) {
+        const bool moved = !hasLastCamera ||
+            std::abs(camera.x - lastCameraX) > 0.25f ||
+            std::abs(camera.y - lastCameraY) > 0.25f ||
+            std::abs(camera.z - lastCameraZ) > 0.25f ||
+            std::abs(camera.pitch - lastCameraPitch) > 0.5f ||
+            std::abs(camera.yaw - lastCameraYaw) > 0.5f;
+        if (moved) {
+            occlusionResults.clear();
+            for (FrameData& frame : frames) frame.queriedChunks.clear();
+            lastCameraX = camera.x;
+            lastCameraY = camera.y;
+            lastCameraZ = camera.z;
+            lastCameraPitch = camera.pitch;
+            lastCameraYaw = camera.yaw;
+            hasLastCamera = true;
+        }
+    }
+
+    void updateWindowTitle(const WorldRenderStats& stats) {
+        ++fpsWindowFrames;
+        const auto now = std::chrono::steady_clock::now();
+        const std::chrono::duration<float> elapsed = now - fpsWindowStart;
+        if (elapsed.count() < 1.0f) return;
+
+        const uint32_t fps = static_cast<uint32_t>(std::lround(fpsWindowFrames / elapsed.count()));
+        char title[256]{};
+        std::snprintf(
+            title,
+            sizeof(title),
+            "BlockHorizon | FPS %u | Visible Chunks %zu / %zu | Draw Calls %zu | Rendered Vertices %zu",
+            fps,
+            stats.visibleChunks,
+            stats.totalChunks,
+            stats.drawCalls,
+            stats.renderedVertices);
+        SetWindowTextA(window, title);
+        fpsWindowFrames = 0;
+        fpsWindowStart = now;
     }
 
     void ensureVertexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
@@ -938,6 +1046,10 @@ struct VulkanRenderer::Impl {
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         checkVk(vkBeginCommandBuffer(frame.commandBuffer, &beginInfo), "Beginning Vulkan command buffer");
+        frame.queriedChunks.clear();
+        if (!ranges.empty()) {
+            vkCmdResetQueryPool(frame.commandBuffer, frame.occlusionQueries, 0, static_cast<uint32_t>(ranges.size()));
+        }
 
         std::array<VkClearValue, 2> clearValues{};
         clearValues[0].color = { { 0.53f, 0.81f, 0.92f, 1.0f } };
@@ -964,7 +1076,18 @@ struct VulkanRenderer::Impl {
         if (!ranges.empty()) {
             const VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(frame.commandBuffer, 0, 1, &frame.vertexBuffer, &offset);
+            VkPipeline boundPipeline = graphicsPipeline;
+            uint32_t queryIndex = 0;
             for (const ChunkDrawRange& range : ranges) {
+                const ChunkPos chunk{ range.chunkX, range.chunkY, range.chunkZ };
+                const auto occlusion = occlusionResults.find(chunk);
+                const bool occluded = occlusion != occlusionResults.end() && occlusion->second;
+                const VkPipeline requiredPipeline = occluded ? occlusionPipeline : graphicsPipeline;
+                if (requiredPipeline != boundPipeline) {
+                    vkCmdBindPipeline(frame.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, requiredPipeline);
+                    boundPipeline = requiredPipeline;
+                }
+
                 PushConstants constants{};
                 std::copy(viewProjection.values.begin(), viewProjection.values.end(), constants.viewProjection);
                 constants.chunkOffset[0] = range.offsetX;
@@ -978,7 +1101,11 @@ struct VulkanRenderer::Impl {
                     0,
                     sizeof(constants),
                     &constants);
+                vkCmdBeginQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex, 0);
                 vkCmdDraw(frame.commandBuffer, range.vertexCount, 1, range.firstVertex, 0);
+                vkCmdEndQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex);
+                frame.queriedChunks.push_back(chunk);
+                ++queryIndex;
             }
         }
         vkCmdEndRenderPass(frame.commandBuffer);
@@ -1009,26 +1136,33 @@ struct VulkanRenderer::Impl {
 
         FrameData& frame = frames[currentFrame];
         checkVk(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX), "Waiting for frame fence");
+        updateCameraOcclusionState(camera);
+        consumeOcclusionQueries(frame);
 
         const float aspectRatio = static_cast<float>(swapchainExtent.width) /
             static_cast<float>(swapchainExtent.height);
         const Matrix4 viewProjection = camera.viewProjection(aspectRatio);
         std::vector<Vertex> vertices;
         std::vector<ChunkDrawRange> ranges;
+        WorldRenderStats stats;
         collectWorldMeshes(
             world,
             playerChunkX,
             playerChunkZ,
+            camera.y,
             renderDistance,
             viewProjection,
             vertices,
-            ranges);
+            ranges,
+            stats);
+        updateWindowTitle(stats);
 
         if (!vertices.empty()) {
             const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(vertices.size() * sizeof(Vertex));
             ensureVertexBuffer(frame, vertexDataSize);
             std::memcpy(frame.mappedVertices, vertices.data(), static_cast<size_t>(vertexDataSize));
         }
+        ensureOcclusionQueries(frame, static_cast<uint32_t>(ranges.size()));
 
         uint32_t imageIndex = 0;
         const VkResult acquireResult = vkAcquireNextImageKHR(

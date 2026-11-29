@@ -1,8 +1,10 @@
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <filesystem>
+#include <stdexcept>
 
 #include "chunk.hpp"
 #include "worldRender.hpp"
@@ -27,9 +29,11 @@ Chunk::~Chunk() {
     }
 }
 
-uint8_t Chunk::getBlock(uint16_t blockCoordinates) {
-    if (blockCoordinates >= 4096 || isAllAir || blocksArray == nullptr)
+uint8_t Chunk::getBlock(uint16_t blockCoordinates) const {
+    if (blockCoordinates >= 4096)
         return 0;
+    std::shared_lock<std::shared_mutex> lock(blocksMutex);
+    if (isAllAir || blocksArray == nullptr) return 0;
     return blocksArray[blockCoordinates];
 }
 
@@ -38,7 +42,8 @@ void Chunk::setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t new
     if (blockCordinates >= 4096)
         return;
 
-    uint8_t oldBlockId = getBlock(blockCordinates);
+    std::unique_lock<std::shared_mutex> lock(blocksMutex);
+    uint8_t oldBlockId = isAllAir || blocksArray == nullptr ? 0 : blocksArray[blockCordinates];
     if (oldBlockId == newBlockId)
         return;
 
@@ -66,107 +71,235 @@ void Chunk::setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t new
     }
 }
 
-uint8_t Chunk::getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) {
+uint8_t Chunk::getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) const {
+    std::shared_lock<std::shared_mutex> lock(blocksMutex);
     if (blocksArray == nullptr) {
         return 0;
     }
     return blocksArray[localx + (localz * 16) + (localy * 256)];
 }
 
-void Chunk::buildMesh(World* world) {
-    mesh.clear();
-    if (isAllAir || blocksArray == nullptr) {
-        dirty = false;
-        return;
+bool Chunk::getIsAllAir() const {
+    std::shared_lock<std::shared_mutex> lock(blocksMutex);
+    return isAllAir;
+}
+
+bool Chunk::tryBeginMeshBuild(int lod) {
+    if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    std::lock_guard<std::mutex> lock(meshMutex);
+    const size_t index = static_cast<size_t>(lod);
+    if (meshBuildsInProgress[index] ||
+        (meshes[index] != nullptr && meshRevisions[index] == revision)) {
+        return false;
+    }
+    meshBuildsInProgress[index] = true;
+    return true;
+}
+
+void Chunk::cancelMeshBuild(int lod) {
+    std::lock_guard<std::mutex> lock(meshMutex);
+    meshBuildsInProgress[static_cast<size_t>(lod)] = false;
+}
+
+std::shared_ptr<const std::vector<Vertex>> Chunk::getMesh(int lod) const {
+    if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    std::lock_guard<std::mutex> lock(meshMutex);
+    const size_t index = static_cast<size_t>(lod);
+    return meshes[index];
+}
+
+void Chunk::buildMesh(World* world, int lod) {
+    if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    uint64_t buildRevision = 0;
+    {
+        std::lock_guard<std::mutex> lock(meshMutex);
+        buildRevision = revision;
     }
 
-    // Cache neighbor chunks to avoid repeated world lookups.
-    Chunk* neighborYP = world->getChunkSafe(chunkX, chunkY + 1, chunkZ);
-    Chunk* neighborYM = world->getChunkSafe(chunkX, chunkY - 1, chunkZ);
-    Chunk* neighborZP = world->getChunkSafe(chunkX, chunkY, chunkZ + 1);
-    Chunk* neighborZM = world->getChunkSafe(chunkX, chunkY, chunkZ - 1);
-    Chunk* neighborXP = world->getChunkSafe(chunkX + 1, chunkY, chunkZ);
-    Chunk* neighborXM = world->getChunkSafe(chunkX - 1, chunkY, chunkZ);
+    try {
+        auto result = std::make_shared<std::vector<Vertex>>();
+        std::array<uint8_t, 4096> sourceBlocks{};
+        bool hasBlocks = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(blocksMutex);
+            hasBlocks = !isAllAir && blocksArray != nullptr;
+            if (hasBlocks) std::copy(blocksArray, blocksArray + sourceBlocks.size(), sourceBlocks.begin());
+        }
+        if (hasBlocks) {
+            const int scale = 1 << lod;
+            const int side = 16 / scale;
+            const size_t cellCount = static_cast<size_t>(side * side * side);
+            std::vector<uint8_t> coarseBlocks(cellCount, 0);
+            const auto coarseIndex = [side](int x, int y, int z) {
+                return static_cast<size_t>(x + z * side + y * side * side);
+            };
+            const auto localBlock = [&sourceBlocks](int x, int y, int z) {
+                return sourceBlocks[static_cast<size_t>(x + z * 16 + y * 256)];
+            };
+            const auto isTransparent = [](uint8_t id) {
+                return id == 0 || id == 5 || id == 6 || id == 10 || id == 11 || id == 13;
+            };
 
-    for (int x = 0; x < 16; ++x) {
-        for (int y = 0; y < 16; ++y) {
-            for (int z = 0; z < 16; ++z) {
-
-                uint8_t blockId = getBlockId(x, y, z);
-                if (blockId == 0) continue;
-
-                BlockColor baseColor = getBlockColor(blockId);
-                float gx = x, gy = y, gz = z;
-
-                // Top face
-                bool drawTop = false;
-                if (y == 15) drawTop = (neighborYP == nullptr || neighborYP->getBlockId(x, 0, z) == 0);
-                else         drawTop = (getBlockId(x, y + 1, z) == 0);
-
-                if (drawTop) {
-                    uint8_t r = std::min(255, baseColor.r + 20); uint8_t g = std::min(255, baseColor.g + 20); uint8_t b = std::min(255, baseColor.b + 20);
-                    mesh.push_back({ gx, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b });
-                    mesh.push_back({ gx + 1, gy + 1, gz, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
+            for (int x = 0; x < side; ++x) {
+                for (int y = 0; y < side; ++y) {
+                    for (int z = 0; z < side; ++z) {
+                        uint8_t transparentBlock = 0;
+                        for (int dx = 0; dx < scale; ++dx) {
+                            for (int dy = 0; dy < scale; ++dy) {
+                                for (int dz = 0; dz < scale; ++dz) {
+                                    const uint8_t id = localBlock(
+                                        x * scale + dx,
+                                        y * scale + dy,
+                                        z * scale + dz);
+                                    if (id == 0) continue;
+                                    if (!isTransparent(id)) {
+                                        coarseBlocks[coarseIndex(x, y, z)] = id;
+                                        dx = dy = dz = scale;
+                                    } else if (transparentBlock == 0) {
+                                        transparentBlock = id;
+                                    }
+                                }
+                            }
+                        }
+                        if (coarseBlocks[coarseIndex(x, y, z)] == 0) {
+                            coarseBlocks[coarseIndex(x, y, z)] = transparentBlock;
+                        }
+                    }
                 }
+            }
 
-                // Bottom face
-                bool drawBottom = false;
-                if (y == 0) drawBottom = (neighborYM == nullptr || neighborYM->getBlockId(x, 15, z) == 0);
-                else        drawBottom = (getBlockId(x, y - 1, z) == 0);
+            Chunk* neighborYP = world->getChunkSafe(chunkX, chunkY + 1, chunkZ);
+            Chunk* neighborYM = world->getChunkSafe(chunkX, chunkY - 1, chunkZ);
+            Chunk* neighborZP = world->getChunkSafe(chunkX, chunkY, chunkZ + 1);
+            Chunk* neighborZM = world->getChunkSafe(chunkX, chunkY, chunkZ - 1);
+            Chunk* neighborXP = world->getChunkSafe(chunkX + 1, chunkY, chunkZ);
+            Chunk* neighborXM = world->getChunkSafe(chunkX - 1, chunkY, chunkZ);
 
-                if (drawBottom) {
-                    uint8_t r = baseColor.r * 0.5f; uint8_t g = baseColor.g * 0.5f; uint8_t b = baseColor.b * 0.5f;
-                    mesh.push_back({ gx, gy, gz, r, g, b }); mesh.push_back({ gx + 1, gy, gz, r, g, b });
-                    mesh.push_back({ gx + 1, gy, gz + 1, r, g, b }); mesh.push_back({ gx, gy, gz + 1, r, g, b });
+            const auto faceVisible = [&isTransparent](uint8_t block, uint8_t neighbor) {
+                return isTransparent(neighbor) && !(block == 10 && neighbor == 10);
+            };
+            const auto boundaryVisible = [&faceVisible, scale](
+                uint8_t block, const Chunk* neighbor, int axis, int x, int y, int z, bool positive) {
+                if (neighbor == nullptr) return true;
+                for (int first = 0; first < scale; ++first) {
+                    for (int second = 0; second < scale; ++second) {
+                        uint8_t neighborBlock = 0;
+                        if (axis == 0) {
+                            neighborBlock = neighbor->getBlockId(
+                                static_cast<uint8_t>(x * scale + first),
+                                static_cast<uint8_t>(positive ? 0 : 15),
+                                static_cast<uint8_t>(z * scale + second));
+                        } else if (axis == 1) {
+                            neighborBlock = neighbor->getBlockId(
+                                static_cast<uint8_t>(x * scale + first),
+                                static_cast<uint8_t>(y * scale + second),
+                                static_cast<uint8_t>(positive ? 0 : 15));
+                        } else {
+                            neighborBlock = neighbor->getBlockId(
+                                static_cast<uint8_t>(positive ? 0 : 15),
+                                static_cast<uint8_t>(y * scale + first),
+                                static_cast<uint8_t>(z * scale + second));
+                        }
+                        if (faceVisible(block, neighborBlock)) return true;
+                    }
                 }
+                return false;
+            };
+            const auto addFace = [&result](
+                float x0, float y0, float z0,
+                float x1, float y1, float z1,
+                float x2, float y2, float z2,
+                float x3, float y3, float z3,
+                uint8_t r, uint8_t g, uint8_t b) {
+                result->push_back({ x0, y0, z0, r, g, b });
+                result->push_back({ x1, y1, z1, r, g, b });
+                result->push_back({ x2, y2, z2, r, g, b });
+                result->push_back({ x3, y3, z3, r, g, b });
+            };
 
-                // Front face
-                bool drawFront = false;
-                if (z == 15) drawFront = (neighborZP == nullptr || neighborZP->getBlockId(x, y, 0) == 0);
-                else         drawFront = (getBlockId(x, y, z + 1) == 0);
+            for (int x = 0; x < side; ++x) {
+                for (int y = 0; y < side; ++y) {
+                    for (int z = 0; z < side; ++z) {
+                        const uint8_t blockId = coarseBlocks[coarseIndex(x, y, z)];
+                        if (blockId == 0) continue;
 
-                if (drawFront) {
-                    uint8_t r = baseColor.r * 0.8f; uint8_t g = baseColor.g * 0.8f; uint8_t b = baseColor.b * 0.8f;
-                    mesh.push_back({ gx, gy, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy, gz + 1, r, g, b });
-                    mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz + 1, r, g, b });
-                }
+                        const BlockColor color = getBlockColor(blockId);
+                        const float gx = static_cast<float>(x * scale);
+                        const float gy = static_cast<float>(y * scale);
+                        const float gz = static_cast<float>(z * scale);
+                        const float endX = gx + static_cast<float>(scale);
+                        const float endY = gy + static_cast<float>(scale);
+                        const float endZ = gz + static_cast<float>(scale);
 
-                // Back face
-                bool drawBack = false;
-                if (z == 0) drawBack = (neighborZM == nullptr || neighborZM->getBlockId(x, y, 15) == 0);
-                else        drawBack = (getBlockId(x, y, z - 1) == 0);
+                        const bool drawTop = y + 1 < side ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y + 1, z)]) :
+                            boundaryVisible(blockId, neighborYP, 0, x, y, z, true);
+                        const bool drawBottom = y > 0 ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y - 1, z)]) :
+                            boundaryVisible(blockId, neighborYM, 0, x, y, z, false);
+                        const bool drawFront = z + 1 < side ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y, z + 1)]) :
+                            boundaryVisible(blockId, neighborZP, 1, x, y, z, true);
+                        const bool drawBack = z > 0 ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y, z - 1)]) :
+                            boundaryVisible(blockId, neighborZM, 1, x, y, z, false);
+                        const bool drawLeft = x > 0 ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x - 1, y, z)]) :
+                            boundaryVisible(blockId, neighborXM, 2, x, y, z, false);
+                        const bool drawRight = x + 1 < side ?
+                            faceVisible(blockId, coarseBlocks[coarseIndex(x + 1, y, z)]) :
+                            boundaryVisible(blockId, neighborXP, 2, x, y, z, true);
 
-                if (drawBack) {
-                    uint8_t r = baseColor.r * 0.8f; uint8_t g = baseColor.g * 0.8f; uint8_t b = baseColor.b * 0.8f;
-                    mesh.push_back({ gx + 1, gy, gz, r, g, b }); mesh.push_back({ gx, gy, gz, r, g, b });
-                    mesh.push_back({ gx, gy + 1, gz, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz, r, g, b });
-                }
-
-                // Left face
-                bool drawLeft = false;
-                if (x == 0) drawLeft = (neighborXM == nullptr || neighborXM->getBlockId(15, y, z) == 0);
-                else        drawLeft = (getBlockId(x - 1, y, z) == 0);
-
-                if (drawLeft) {
-                    uint8_t r = baseColor.r * 0.7f; uint8_t g = baseColor.g * 0.7f; uint8_t b = baseColor.b * 0.7f;
-                    mesh.push_back({ gx, gy, gz, r, g, b }); mesh.push_back({ gx, gy, gz + 1, r, g, b });
-                    mesh.push_back({ gx, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
-                }
-
-                // Right face
-                bool drawRight = false;
-                if (x == 15) drawRight = (neighborXP == nullptr || neighborXP->getBlockId(0, y, z) == 0);
-                else         drawRight = (getBlockId(x + 1, y, z) == 0);
-
-                if (drawRight) {
-                    uint8_t r = baseColor.r * 0.7f; uint8_t g = baseColor.g * 0.7f; uint8_t b = baseColor.b * 0.7f;
-                    mesh.push_back({ gx + 1, gy, gz + 1, r, g, b }); mesh.push_back({ gx + 1, gy, gz, r, g, b });
-                    mesh.push_back({ gx + 1, gy + 1, gz, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b });
+                        if (drawTop) {
+                            addFace(gx, endY, endZ, endX, endY, endZ, endX, endY, gz, gx, endY, gz,
+                                static_cast<uint8_t>(std::min(255, color.r + 20)),
+                                static_cast<uint8_t>(std::min(255, color.g + 20)),
+                                static_cast<uint8_t>(std::min(255, color.b + 20)));
+                        }
+                        if (drawBottom) {
+                            addFace(gx, gy, gz, endX, gy, gz, endX, gy, endZ, gx, gy, endZ,
+                                static_cast<uint8_t>(color.r * 0.5f),
+                                static_cast<uint8_t>(color.g * 0.5f),
+                                static_cast<uint8_t>(color.b * 0.5f));
+                        }
+                        if (drawFront) {
+                            addFace(gx, gy, endZ, endX, gy, endZ, endX, endY, endZ, gx, endY, endZ,
+                                static_cast<uint8_t>(color.r * 0.8f),
+                                static_cast<uint8_t>(color.g * 0.8f),
+                                static_cast<uint8_t>(color.b * 0.8f));
+                        }
+                        if (drawBack) {
+                            addFace(endX, gy, gz, gx, gy, gz, gx, endY, gz, endX, endY, gz,
+                                static_cast<uint8_t>(color.r * 0.8f),
+                                static_cast<uint8_t>(color.g * 0.8f),
+                                static_cast<uint8_t>(color.b * 0.8f));
+                        }
+                        if (drawLeft) {
+                            addFace(gx, gy, gz, gx, gy, endZ, gx, endY, endZ, gx, endY, gz,
+                                static_cast<uint8_t>(color.r * 0.7f),
+                                static_cast<uint8_t>(color.g * 0.7f),
+                                static_cast<uint8_t>(color.b * 0.7f));
+                        }
+                        if (drawRight) {
+                            addFace(endX, gy, endZ, endX, gy, gz, endX, endY, gz, endX, endY, endZ,
+                                static_cast<uint8_t>(color.r * 0.7f),
+                                static_cast<uint8_t>(color.g * 0.7f),
+                                static_cast<uint8_t>(color.b * 0.7f));
+                        }
+                    }
                 }
             }
         }
+
+        std::lock_guard<std::mutex> lock(meshMutex);
+        const size_t index = static_cast<size_t>(lod);
+        meshes[index] = std::move(result);
+        meshRevisions[index] = buildRevision;
+        meshBuildsInProgress[index] = false;
+    } catch (...) {
+        cancelMeshBuild(lod);
+        throw;
     }
-    dirty = false;
 }
 
 void Chunk::saveToFile(const std::string& saveFolder) {
@@ -180,6 +313,7 @@ void Chunk::saveToFile(const std::string& saveFolder) {
     std::ofstream out(filename, std::ios::binary);
     if (!out) return;
 
+    std::shared_lock<std::shared_mutex> lock(blocksMutex);
     // Store whether the chunk contains only air.
     out.write(reinterpret_cast<const char*>(&isAllAir), sizeof(bool));
 
@@ -197,6 +331,7 @@ bool Chunk::loadFromFile(const std::string& saveFolder) {
     std::ifstream in(filename, std::ios::binary);
     if (!in) return false;
 
+    std::unique_lock<std::shared_mutex> lock(blocksMutex);
     in.read(reinterpret_cast<char*>(&isAllAir), sizeof(bool));
 
     if (!isAllAir) {
@@ -217,6 +352,6 @@ bool Chunk::loadFromFile(const std::string& saveFolder) {
     }
 
     in.close();
-    dirty = true; 
+    setDirty(true);
     return true;
 }

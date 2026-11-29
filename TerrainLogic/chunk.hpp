@@ -1,6 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <vector>
 #include <string>
 
@@ -17,9 +21,13 @@ class Chunk {
         uint8_t nonAirBlockCount;
         int64_t chunkX, chunkY, chunkZ;
         bool isAllAir;
+        mutable std::shared_mutex blocksMutex;
 
-        std::vector<Vertex> mesh;
-        bool dirty = true;
+        std::array<std::shared_ptr<const std::vector<Vertex>>, 3> meshes{};
+        std::array<uint64_t, 3> meshRevisions{};
+        std::array<bool, 3> meshBuildsInProgress{};
+        uint64_t revision = 1;
+        mutable std::mutex meshMutex;
 
     public:
         Chunk(int64_t x, int64_t y, int64_t z);
@@ -28,27 +36,24 @@ class Chunk {
         void saveToFile(const std::string& saveFolder);
         bool loadFromFile(const std::string& saveFolder);
         
-        bool getIsAllAir() const {
-            return isAllAir;
-        }
+        bool getIsAllAir() const;
 
-        uint8_t getBlock(uint16_t blockCoordinates);
+        uint8_t getBlock(uint16_t blockCoordinates) const;
         void setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t newBlockId);
 
-        uint8_t getBlockId(uint8_t localx, uint8_t localy, uint8_t localz);
+        uint8_t getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) const;
 
-        void buildMesh(World* world);
+        bool tryBeginMeshBuild(int lod);
+        void cancelMeshBuild(int lod);
+        void buildMesh(World* world, int lod);
 
-        const std::vector<Vertex>& getMesh() const {
-            return mesh;
-        }
-
-        bool isDirty() const {
-            return dirty;
-        }
+        std::shared_ptr<const std::vector<Vertex>> getMesh(int lod) const;
 
         void setDirty(bool value) {
-            dirty = value;
+            if (value) {
+                std::lock_guard<std::mutex> lock(meshMutex);
+                ++revision;
+            }
         }
 };
 

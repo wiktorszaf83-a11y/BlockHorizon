@@ -35,3 +35,17 @@ bool Frustum::isSphereInFrustum(float x, float y, float z, float radius) const {
     }
     return true;
 }
+
+bool Frustum::isAabbInFrustum(
+    float minX, float minY, float minZ,
+    float maxX, float maxY, float maxZ) const {
+    for (const Plane& plane : planes) {
+        const float positiveX = plane.a >= 0.0f ? maxX : minX;
+        const float positiveY = plane.b >= 0.0f ? maxY : minY;
+        const float positiveZ = plane.c >= 0.0f ? maxZ : minZ;
+        if (plane.distanceToPoint(positiveX, positiveY, positiveZ) < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
