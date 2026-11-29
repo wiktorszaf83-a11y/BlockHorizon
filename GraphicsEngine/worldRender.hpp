@@ -1,15 +1,15 @@
 #pragma once
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "chunk.hpp"
 #include "frustum.hpp"
-
-class World;
+#include "world.hpp"
 
 struct ChunkDrawRange {
-    uint32_t firstVertex;
-    uint32_t vertexCount;
+    uint32_t firstIndex;
+    uint32_t indexCount;
     float offsetX;
     float offsetY;
     float offsetZ;
@@ -19,8 +19,9 @@ struct ChunkDrawRange {
 };
 
 struct WorldRenderStats {
-    size_t visibleChunks = 0;
-    size_t totalChunks = 0;
+    size_t drawnSections = 0;
+    size_t frustumSections = 0;
+    size_t totalLoaded = 0;
     size_t drawCalls = 0;
     size_t renderedVertices = 0;
 };
@@ -33,8 +34,10 @@ void collectWorldMeshes(
     int renderDistance,
     const Matrix4& viewProjection,
     std::vector<Vertex>& vertices,
+    std::vector<uint32_t>& indices,
     std::vector<ChunkDrawRange>& ranges,
-    WorldRenderStats& stats);
+    WorldRenderStats& stats,
+    const std::unordered_map<ChunkPos, bool, ChunkPosHash>& occlusionResults);
 
 struct BlockColor {
     uint8_t r;

@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <vector>
 
@@ -51,6 +52,7 @@ class World {
     private:
         std::unordered_map<ChunkPos, std::shared_ptr<Chunk>, ChunkPosHash> chunks;
         mutable std::shared_mutex chunkMutex;
+        std::atomic<uint64_t> visibilityRevision{ 1 };
 
         struct WorkerTask {
             WorkerJobType type;
@@ -108,6 +110,8 @@ class World {
             int radius,
             const std::filesystem::path& chunkSaveDirectory);
         size_t getChunkCount() const;
+        size_t getLoadedColumnCount() const;
+        uint64_t getVisibilityRevision() const;
         bool requestChunkGeneration(
             int64_t chunkX,
             int64_t chunkY,

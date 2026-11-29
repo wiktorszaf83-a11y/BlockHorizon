@@ -90,6 +90,10 @@ struct FrameData {
     VkDeviceMemory vertexMemory = VK_NULL_HANDLE;
     void* mappedVertices = nullptr;
     VkDeviceSize vertexCapacity = 0;
+    VkBuffer indexBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory indexMemory = VK_NULL_HANDLE;
+    void* mappedIndices = nullptr;
+    VkDeviceSize indexCapacity = 0;
     VkBuffer uiVertexBuffer = VK_NULL_HANDLE;
     VkDeviceMemory uiVertexMemory = VK_NULL_HANDLE;
     void* mappedUiVertices = nullptr;
@@ -269,7 +273,6 @@ struct VulkanRenderer::Impl {
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline graphicsPipeline = VK_NULL_HANDLE;
-    VkPipeline occlusionPipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout uiDescriptorSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool uiDescriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet uiDescriptorSet = VK_NULL_HANDLE;
@@ -282,6 +285,9 @@ struct VulkanRenderer::Impl {
     std::vector<VkFramebuffer> framebuffers;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<FrameData, FramesInFlight> frames{};
+    std::vector<Vertex> worldVertices;
+    std::vector<uint32_t> worldIndices;
+    std::vector<ChunkDrawRange> chunkDrawRanges;
     std::vector<VkFence> imagesInFlight;
     uint32_t currentFrame = 0;
     uint32_t requestedWidth = 0;
@@ -298,6 +304,8 @@ struct VulkanRenderer::Impl {
     float lastCameraYaw = 0.0f;
     bool hasLastCamera = false;
     World* lastWorld = nullptr;
+    uint64_t lastWorldVisibilityRevision = 0;
+    std::chrono::steady_clock::time_point lastFrameStart = std::chrono::steady_clock::now();
 
     ~Impl() {
         cleanup();
@@ -1111,16 +1119,9 @@ struct VulkanRenderer::Impl {
 
         const VkResult pipelineResult = vkCreateGraphicsPipelines(
             device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &graphicsPipeline);
-        depthStencil.depthWriteEnable = VK_FALSE;
-        colorBlendAttachment.colorWriteMask = 0;
-        const VkResult occlusionPipelineResult = pipelineResult == VK_SUCCESS ?
-            vkCreateGraphicsPipelines(
-                device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &occlusionPipeline) :
-            pipelineResult;
         vkDestroyShaderModule(device, fragmentShader, nullptr);
         vkDestroyShaderModule(device, vertexShader, nullptr);
         checkVk(pipelineResult, "Creating Vulkan graphics pipeline");
-        checkVk(occlusionPipelineResult, "Creating Vulkan occlusion-query pipeline");
     }
 
     void createUiPipeline() {
@@ -1296,10 +1297,6 @@ struct VulkanRenderer::Impl {
             vkDestroyPipeline(device, graphicsPipeline, nullptr);
             graphicsPipeline = VK_NULL_HANDLE;
         }
-        if (occlusionPipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(device, occlusionPipeline, nullptr);
-            occlusionPipeline = VK_NULL_HANDLE;
-        }
         if (uiPipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, uiPipeline, nullptr);
             uiPipeline = VK_NULL_HANDLE;
@@ -1392,6 +1389,18 @@ struct VulkanRenderer::Impl {
                 vkFreeMemory(device, frame.vertexMemory, nullptr);
                 frame.vertexMemory = VK_NULL_HANDLE;
             }
+            if (frame.mappedIndices != nullptr && frame.indexMemory != VK_NULL_HANDLE) {
+                vkUnmapMemory(device, frame.indexMemory);
+                frame.mappedIndices = nullptr;
+            }
+            if (frame.indexBuffer != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device, frame.indexBuffer, nullptr);
+                frame.indexBuffer = VK_NULL_HANDLE;
+            }
+            if (frame.indexMemory != VK_NULL_HANDLE) {
+                vkFreeMemory(device, frame.indexMemory, nullptr);
+                frame.indexMemory = VK_NULL_HANDLE;
+            }
             if (frame.mappedUiVertices != nullptr && frame.uiVertexMemory != VK_NULL_HANDLE) {
                 vkUnmapMemory(device, frame.uiVertexMemory);
                 frame.mappedUiVertices = nullptr;
@@ -1418,6 +1427,7 @@ struct VulkanRenderer::Impl {
             }
             frame.commandBuffer = VK_NULL_HANDLE;
             frame.vertexCapacity = 0;
+            frame.indexCapacity = 0;
             frame.uiVertexCapacity = 0;
             frame.queryCapacity = 0;
             frame.queriedChunks.clear();
@@ -1442,29 +1452,33 @@ struct VulkanRenderer::Impl {
 
     void consumeOcclusionQueries(FrameData& frame) {
         if (frame.queriedChunks.empty()) return;
-        std::vector<uint64_t> sampleCounts(frame.queriedChunks.size());
-        checkVk(vkGetQueryPoolResults(
+        std::vector<std::array<uint64_t, 2>> queryResults(frame.queriedChunks.size());
+        const VkResult result = vkGetQueryPoolResults(
             device,
             frame.occlusionQueries,
             0,
-            static_cast<uint32_t>(sampleCounts.size()),
-            sampleCounts.size() * sizeof(uint64_t),
-            sampleCounts.data(),
-            sizeof(uint64_t),
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
-            "Reading chunk occlusion-query results");
-        for (size_t index = 0; index < sampleCounts.size(); ++index) {
-            occlusionResults[frame.queriedChunks[index]] = sampleCounts[index] == 0;
+            static_cast<uint32_t>(queryResults.size()),
+            queryResults.size() * sizeof(queryResults.front()),
+            queryResults.data(),
+            sizeof(queryResults.front()),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (result == VK_NOT_READY) return;
+        checkVk(result, "Reading chunk occlusion-query results");
+        for (size_t index = 0; index < queryResults.size(); ++index) {
+            if (queryResults[index][1] == 0) continue;
+            occlusionResults[frame.queriedChunks[index]] = queryResults[index][0] == 0;
         }
     }
 
     void updateCameraOcclusionState(const Camera& camera) {
+        constexpr float positionInvalidationThreshold = 2.0f;
+        constexpr float angleInvalidationThreshold = 5.0f;
         const bool moved = !hasLastCamera ||
-            std::abs(camera.x - lastCameraX) > 0.25f ||
-            std::abs(camera.y - lastCameraY) > 0.25f ||
-            std::abs(camera.z - lastCameraZ) > 0.25f ||
-            std::abs(camera.pitch - lastCameraPitch) > 0.5f ||
-            std::abs(camera.yaw - lastCameraYaw) > 0.5f;
+            std::abs(camera.x - lastCameraX) > positionInvalidationThreshold ||
+            std::abs(camera.y - lastCameraY) > positionInvalidationThreshold ||
+            std::abs(camera.z - lastCameraZ) > positionInvalidationThreshold ||
+            std::abs(camera.pitch - lastCameraPitch) > angleInvalidationThreshold ||
+            std::abs(camera.yaw - lastCameraYaw) > angleInvalidationThreshold;
         if (moved) {
             occlusionResults.clear();
             for (FrameData& frame : frames) frame.queriedChunks.clear();
@@ -1477,21 +1491,24 @@ struct VulkanRenderer::Impl {
         }
     }
 
-    void updateWindowTitle(const WorldRenderStats& stats) {
+    void updateWindowTitle(const WorldRenderStats& stats, float frameTimeMs) {
         ++fpsWindowFrames;
         const auto now = std::chrono::steady_clock::now();
         const std::chrono::duration<float> elapsed = now - fpsWindowStart;
         if (elapsed.count() < 1.0f) return;
 
         const uint32_t fps = static_cast<uint32_t>(std::lround(fpsWindowFrames / elapsed.count()));
-        char title[256]{};
+        char title[512]{};
         std::snprintf(
             title,
             sizeof(title),
-            "BlockHorizon | FPS %u | Visible Chunks %zu / %zu | Draw Calls %zu | Rendered Vertices %zu",
+            "BlockHorizon | GPU %s | FPS %u | Frame Time %.2f ms | Drawn Sections %zu / Frustum Sections %zu / Total Loaded %zu | Draw Calls %zu | Rendered Vertices %zu",
+            selectedDeviceProperties.deviceName,
             fps,
-            stats.visibleChunks,
-            stats.totalChunks,
+            frameTimeMs,
+            stats.drawnSections,
+            stats.frustumSections,
+            stats.totalLoaded,
             stats.drawCalls,
             stats.renderedVertices);
         SetWindowTextA(window, title);
@@ -1528,6 +1545,37 @@ struct VulkanRenderer::Impl {
         checkVk(vkMapMemory(device, frame.vertexMemory, 0, capacity, 0, &frame.mappedVertices),
             "Mapping Vulkan vertex buffer");
         frame.vertexCapacity = capacity;
+    }
+
+    void ensureIndexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
+        if (requiredSize <= frame.indexCapacity) return;
+        if (frame.mappedIndices != nullptr) {
+            vkUnmapMemory(device, frame.indexMemory);
+            frame.mappedIndices = nullptr;
+        }
+        if (frame.indexBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device, frame.indexBuffer, nullptr);
+        if (frame.indexMemory != VK_NULL_HANDLE) vkFreeMemory(device, frame.indexMemory, nullptr);
+        frame.indexBuffer = VK_NULL_HANDLE;
+        frame.indexMemory = VK_NULL_HANDLE;
+        frame.indexCapacity = 0;
+
+        VkDeviceSize capacity = 4096;
+        while (capacity < requiredSize) {
+            if (capacity > std::numeric_limits<VkDeviceSize>::max() / 2) {
+                capacity = requiredSize;
+                break;
+            }
+            capacity *= 2;
+        }
+        createBuffer(
+            capacity,
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            frame.indexBuffer,
+            frame.indexMemory);
+        checkVk(vkMapMemory(device, frame.indexMemory, 0, capacity, 0, &frame.mappedIndices),
+            "Mapping Vulkan index buffer");
+        frame.indexCapacity = capacity;
     }
 
     void ensureUiVertexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
@@ -1605,18 +1653,9 @@ struct VulkanRenderer::Impl {
         if (!ranges.empty()) {
             const VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(frame.commandBuffer, 0, 1, &frame.vertexBuffer, &offset);
-            VkPipeline boundPipeline = graphicsPipeline;
+            vkCmdBindIndexBuffer(frame.commandBuffer, frame.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
             uint32_t queryIndex = 0;
             for (const ChunkDrawRange& range : ranges) {
-                const ChunkPos chunk{ range.chunkX, range.chunkY, range.chunkZ };
-                const auto occlusion = occlusionResults.find(chunk);
-                const bool occluded = occlusion != occlusionResults.end() && occlusion->second;
-                const VkPipeline requiredPipeline = occluded ? occlusionPipeline : graphicsPipeline;
-                if (requiredPipeline != boundPipeline) {
-                    vkCmdBindPipeline(frame.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, requiredPipeline);
-                    boundPipeline = requiredPipeline;
-                }
-
                 PushConstants constants{};
                 std::copy(viewProjection.values.begin(), viewProjection.values.end(), constants.viewProjection);
                 constants.chunkOffset[0] = range.offsetX;
@@ -1635,9 +1674,9 @@ struct VulkanRenderer::Impl {
                     sizeof(constants),
                     &constants);
                 vkCmdBeginQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex, 0);
-                vkCmdDraw(frame.commandBuffer, range.vertexCount, 1, range.firstVertex, 0);
+                vkCmdDrawIndexed(frame.commandBuffer, range.indexCount, 1, range.firstIndex, 0, 0);
                 vkCmdEndQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex);
-                frame.queriedChunks.push_back(chunk);
+                frame.queriedChunks.push_back({ range.chunkX, range.chunkY, range.chunkZ });
                 ++queryIndex;
             }
         }
@@ -1694,6 +1733,10 @@ struct VulkanRenderer::Impl {
             recreateSwapchain(width, height);
         }
 
+        const auto frameStart = std::chrono::steady_clock::now();
+        const float frameTimeMs = std::chrono::duration<float, std::milli>(
+            frameStart - lastFrameStart).count();
+        lastFrameStart = frameStart;
         FrameData& frame = frames[currentFrame];
         checkVk(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX), "Waiting for frame fence");
         if (world != lastWorld) {
@@ -1701,6 +1744,12 @@ struct VulkanRenderer::Impl {
             for (FrameData& pendingFrame : frames) pendingFrame.queriedChunks.clear();
             hasLastCamera = false;
             lastWorld = world;
+            lastWorldVisibilityRevision = world == nullptr ? 0 : world->getVisibilityRevision();
+        }
+        if (world != nullptr && lastWorldVisibilityRevision != world->getVisibilityRevision()) {
+            occlusionResults.clear();
+            for (FrameData& pendingFrame : frames) pendingFrame.queriedChunks.clear();
+            lastWorldVisibilityRevision = world->getVisibilityRevision();
         }
         if (world != nullptr) updateCameraOcclusionState(camera);
         consumeOcclusionQueries(frame);
@@ -1713,9 +1762,12 @@ struct VulkanRenderer::Impl {
                 static_cast<int64_t>(std::floor(camera.x)),
                 static_cast<int64_t>(std::floor(camera.y)),
                 static_cast<int64_t>(std::floor(camera.z))) == 10;
-        std::vector<Vertex> vertices;
-        std::vector<ChunkDrawRange> ranges;
         WorldRenderStats stats;
+        if (world == nullptr) {
+            worldVertices.clear();
+            worldIndices.clear();
+            chunkDrawRanges.clear();
+        }
         if (world != nullptr) {
             collectWorldMeshes(
                 world,
@@ -1724,16 +1776,23 @@ struct VulkanRenderer::Impl {
                 camera.y,
                 renderDistance,
                 viewProjection,
-                vertices,
-                ranges,
-                stats);
-            updateWindowTitle(stats);
+                worldVertices,
+                worldIndices,
+                chunkDrawRanges,
+                stats,
+                occlusionResults);
+            updateWindowTitle(stats, frameTimeMs);
         }
 
-        if (!vertices.empty()) {
-            const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(vertices.size() * sizeof(Vertex));
+        if (!worldVertices.empty()) {
+            const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(worldVertices.size() * sizeof(Vertex));
             ensureVertexBuffer(frame, vertexDataSize);
-            std::memcpy(frame.mappedVertices, vertices.data(), static_cast<size_t>(vertexDataSize));
+            std::memcpy(frame.mappedVertices, worldVertices.data(), static_cast<size_t>(vertexDataSize));
+        }
+        if (!worldIndices.empty()) {
+            const VkDeviceSize indexDataSize = static_cast<VkDeviceSize>(worldIndices.size() * sizeof(uint32_t));
+            ensureIndexBuffer(frame, indexDataSize);
+            std::memcpy(frame.mappedIndices, worldIndices.data(), static_cast<size_t>(indexDataSize));
         }
         if (!uiVertices.empty()) {
             if (uiVertices.size() > std::numeric_limits<uint32_t>::max()) {
@@ -1743,7 +1802,7 @@ struct VulkanRenderer::Impl {
             ensureUiVertexBuffer(frame, uiDataSize);
             std::memcpy(frame.mappedUiVertices, uiVertices.data(), static_cast<size_t>(uiDataSize));
         }
-        ensureOcclusionQueries(frame, static_cast<uint32_t>(ranges.size()));
+        ensureOcclusionQueries(frame, static_cast<uint32_t>(chunkDrawRanges.size()));
 
         uint32_t imageIndex = 0;
         const VkResult acquireResult = vkAcquireNextImageKHR(
@@ -1761,7 +1820,8 @@ struct VulkanRenderer::Impl {
                 "Waiting for swapchain image fence");
         }
         imagesInFlight[imageIndex] = frame.inFlight;
-        recordCommandBuffer(frame, imageIndex, viewProjection, camera, cameraUnderwater, ranges, uiVertices);
+        recordCommandBuffer(
+            frame, imageIndex, viewProjection, camera, cameraUnderwater, chunkDrawRanges, uiVertices);
 
         checkVk(vkResetFences(device, 1, &frame.inFlight), "Resetting frame fence");
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

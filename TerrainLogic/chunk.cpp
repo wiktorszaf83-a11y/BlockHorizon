@@ -22,6 +22,24 @@ Chunk::Chunk(int64_t x, int64_t y, int64_t z, uint16_t noAirBlocksCount, uint8_t
     isAllAir = false;
     blocksArray = new uint8_t[4096];
     std::copy(blocksIn, blocksIn + 4096, blocksArray);
+    occupiedBounds.empty = noAirBlocksCount == 0;
+    if (!occupiedBounds.empty) {
+        occupiedBounds.minX = occupiedBounds.minY = occupiedBounds.minZ = 15;
+        occupiedBounds.maxX = occupiedBounds.maxY = occupiedBounds.maxZ = 0;
+        for (int y = 0; y < 16; ++y) {
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    if (blocksArray[x + z * 16 + y * 256] == 0) continue;
+                    occupiedBounds.minX = static_cast<uint8_t>(std::min<int>(occupiedBounds.minX, x));
+                    occupiedBounds.minY = static_cast<uint8_t>(std::min<int>(occupiedBounds.minY, y));
+                    occupiedBounds.minZ = static_cast<uint8_t>(std::min<int>(occupiedBounds.minZ, z));
+                    occupiedBounds.maxX = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxX, x));
+                    occupiedBounds.maxY = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxY, y));
+                    occupiedBounds.maxZ = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxZ, z));
+                }
+            }
+        }
+    }
 }
 
 Chunk::~Chunk() {
@@ -53,6 +71,7 @@ void Chunk::setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t new
         std::fill(blocksArray, blocksArray + 4096, 0);
         isAllAir = false;
         nonAirBlockCount = 0;
+        occupiedBounds = { localx, localy, localz, localx, localy, localz, false };
     }
 
     if (!isAllAir && blocksArray != nullptr) {
@@ -68,6 +87,18 @@ void Chunk::setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t new
             blocksArray = nullptr;
             isAllAir = true;
             nonAirBlockCount = 0;
+            occupiedBounds = {};
+        } else if (newBlockId != 0) {
+            if (occupiedBounds.empty) {
+                occupiedBounds = { localx, localy, localz, localx, localy, localz, false };
+            } else {
+                occupiedBounds.minX = std::min(occupiedBounds.minX, localx);
+                occupiedBounds.minY = std::min(occupiedBounds.minY, localy);
+                occupiedBounds.minZ = std::min(occupiedBounds.minZ, localz);
+                occupiedBounds.maxX = std::max(occupiedBounds.maxX, localx);
+                occupiedBounds.maxY = std::max(occupiedBounds.maxY, localy);
+                occupiedBounds.maxZ = std::max(occupiedBounds.maxZ, localz);
+            }
         }
     }
 }
@@ -83,6 +114,11 @@ uint8_t Chunk::getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) const 
 bool Chunk::getIsAllAir() const {
     std::shared_lock<std::shared_mutex> lock(blocksMutex);
     return isAllAir;
+}
+
+ChunkBounds Chunk::getOccupiedBounds() const {
+    std::shared_lock<std::shared_mutex> lock(blocksMutex);
+    return occupiedBounds;
 }
 
 std::shared_ptr<std::atomic_bool> Chunk::tryBeginMeshBuild(int lod) {
@@ -269,94 +305,125 @@ bool Chunk::buildMesh(
                 }
                 return block == 10 && adjacentWater ? false : visible;
             };
-            const auto addFace = [&result](
-                float x0, float y0, float z0,
-                float x1, float y1, float z1,
-                float x2, float y2, float z2,
-                float x3, float y3, float z3,
-                uint8_t r, uint8_t g, uint8_t b) {
-                result->push_back({ x0, y0, z0, r, g, b });
-                result->push_back({ x1, y1, z1, r, g, b });
-                result->push_back({ x2, y2, z2, r, g, b });
-                result->push_back({ x3, y3, z3, r, g, b });
+            const auto getNeighborBlock = [&](
+                uint8_t block, int x, int y, int z, int axis, bool positive) -> uint8_t {
+                int nx = x;
+                int ny = y;
+                int nz = z;
+                if (axis == 0) nx += positive ? 1 : -1;
+                else if (axis == 1) ny += positive ? 1 : -1;
+                else nz += positive ? 1 : -1;
+                if (nx >= 0 && nx < side && ny >= 0 && ny < side && nz >= 0 && nz < side) {
+                    return coarseBlocks[coarseIndex(nx, ny, nz)];
+                }
+                if (axis == 0) {
+                    if (boundaryVisible(block, positive ? neighborXP : neighborXM, 2, x, y, z, positive)) return 0;
+                    return block == 5 ? 1 : block;
+                }
+                if (axis == 1) {
+                    if (boundaryVisible(block, positive ? neighborYP : neighborYM, 0, x, y, z, positive)) return 0;
+                    return block == 5 ? 1 : block;
+                }
+                if (boundaryVisible(block, positive ? neighborZP : neighborZM, 1, x, y, z, positive)) return 0;
+                return block == 5 ? 1 : block;
             };
 
-            for (int x = 0; x < side; ++x) {
-                if (cancellationToken->load()) {
-                    cancelMeshBuild(lod, cancellationToken);
-                    return false;
-                }
-                for (int y = 0; y < side; ++y) {
-                    for (int z = 0; z < side; ++z) {
-                        const uint8_t blockId = coarseBlocks[coarseIndex(x, y, z)];
-                        if (blockId == 0) continue;
-
-                        const BlockColor color = getBlockColor(blockId);
-                        const float gx = static_cast<float>(x * scale);
-                        const float gy = static_cast<float>(y * scale);
-                        const float gz = static_cast<float>(z * scale);
-                        const float endX = gx + static_cast<float>(scale);
-                        float endY = gy + static_cast<float>(scale);
-                        const float endZ = gz + static_cast<float>(scale);
-                        if (blockId == 10 && coarseSeaWater[coarseIndex(x, y, z)]) {
-                            const float seaSurface = static_cast<float>(SEA_LEVEL + 1 - chunkY * 16);
-                            endY = std::min(endY, seaSurface);
+            std::vector<uint16_t> mask(static_cast<size_t>(side * side), 0);
+            for (int axis = 0; axis < 3; ++axis) {
+                for (int positiveIndex = 0; positiveIndex < 2; ++positiveIndex) {
+                    const bool positive = positiveIndex != 0;
+                    for (int plane = 0; plane <= side; ++plane) {
+                        if (cancellationToken->load()) {
+                            cancelMeshBuild(lod, cancellationToken);
+                            return false;
+                        }
+                        const int cellAxis = positive ? plane - 1 : plane;
+                        if (cellAxis < 0 || cellAxis >= side) continue;
+                        std::fill(mask.begin(), mask.end(), 0);
+                        for (int u = 0; u < side; ++u) {
+                            for (int v = 0; v < side; ++v) {
+                                const int x = axis == 0 ? cellAxis : u;
+                                const int y = axis == 1 ? cellAxis : (axis == 2 ? v : u);
+                                const int z = axis == 2 ? cellAxis : v;
+                                const uint8_t blockId = coarseBlocks[coarseIndex(x, y, z)];
+                                if (blockId == 0) continue;
+                                const uint8_t adjacent = getNeighborBlock(blockId, x, y, z, axis, positive);
+                                if (!faceVisible(blockId, adjacent)) continue;
+                                const bool seaSurfaceWater = blockId == 10 &&
+                                    coarseSeaWater[coarseIndex(x, y, z)];
+                                mask[static_cast<size_t>(u * side + v)] =
+                                    static_cast<uint16_t>(blockId) | (seaSurfaceWater ? 0x100u : 0u);
+                            }
                         }
 
-                        const bool drawTop = y + 1 < side ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y + 1, z)]) :
-                            boundaryVisible(blockId, neighborYP, 0, x, y, z, true);
-                        const bool drawBottom = y > 0 ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y - 1, z)]) :
-                            boundaryVisible(blockId, neighborYM, 0, x, y, z, false);
-                        const bool drawFront = z + 1 < side ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y, z + 1)]) :
-                            boundaryVisible(blockId, neighborZP, 1, x, y, z, true);
-                        const bool drawBack = z > 0 ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x, y, z - 1)]) :
-                            boundaryVisible(blockId, neighborZM, 1, x, y, z, false);
-                        const bool drawLeft = x > 0 ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x - 1, y, z)]) :
-                            boundaryVisible(blockId, neighborXM, 2, x, y, z, false);
-                        const bool drawRight = x + 1 < side ?
-                            faceVisible(blockId, coarseBlocks[coarseIndex(x + 1, y, z)]) :
-                            boundaryVisible(blockId, neighborXP, 2, x, y, z, true);
+                        for (int u = 0; u < side; ++u) {
+                            for (int v = 0; v < side;) {
+                                const uint16_t key = mask[static_cast<size_t>(u * side + v)];
+                                if (key == 0) {
+                                    ++v;
+                                    continue;
+                                }
+                                int width = 1;
+                                while (v + width < side &&
+                                    mask[static_cast<size_t>(u * side + v + width)] == key) {
+                                    ++width;
+                                }
+                                int height = 1;
+                                bool canGrow = true;
+                                while (u + height < side && canGrow) {
+                                    for (int offset = 0; offset < width; ++offset) {
+                                        if (mask[static_cast<size_t>((u + height) * side + v + offset)] != key) {
+                                            canGrow = false;
+                                            break;
+                                        }
+                                    }
+                                    if (canGrow) ++height;
+                                }
+                                for (int row = 0; row < height; ++row) {
+                                    for (int column = 0; column < width; ++column) {
+                                        mask[static_cast<size_t>((u + row) * side + v + column)] = 0;
+                                    }
+                                }
 
-                        if (drawTop) {
-                            addFace(gx, endY, endZ, endX, endY, endZ, endX, endY, gz, gx, endY, gz,
-                                static_cast<uint8_t>(std::min(255, color.r + 20)),
-                                static_cast<uint8_t>(std::min(255, color.g + 20)),
-                                static_cast<uint8_t>(std::min(255, color.b + 20)));
-                        }
-                        if (drawBottom) {
-                            addFace(gx, gy, gz, endX, gy, gz, endX, gy, endZ, gx, gy, endZ,
-                                static_cast<uint8_t>(color.r * 0.5f),
-                                static_cast<uint8_t>(color.g * 0.5f),
-                                static_cast<uint8_t>(color.b * 0.5f));
-                        }
-                        if (drawFront) {
-                            addFace(gx, gy, endZ, endX, gy, endZ, endX, endY, endZ, gx, endY, endZ,
-                                static_cast<uint8_t>(color.r * 0.8f),
-                                static_cast<uint8_t>(color.g * 0.8f),
-                                static_cast<uint8_t>(color.b * 0.8f));
-                        }
-                        if (drawBack) {
-                            addFace(endX, gy, gz, gx, gy, gz, gx, endY, gz, endX, endY, gz,
-                                static_cast<uint8_t>(color.r * 0.8f),
-                                static_cast<uint8_t>(color.g * 0.8f),
-                                static_cast<uint8_t>(color.b * 0.8f));
-                        }
-                        if (drawLeft) {
-                            addFace(gx, gy, gz, gx, gy, endZ, gx, endY, endZ, gx, endY, gz,
-                                static_cast<uint8_t>(color.r * 0.7f),
-                                static_cast<uint8_t>(color.g * 0.7f),
-                                static_cast<uint8_t>(color.b * 0.7f));
-                        }
-                        if (drawRight) {
-                            addFace(endX, gy, endZ, endX, gy, gz, endX, endY, gz, endX, endY, endZ,
-                                static_cast<uint8_t>(color.r * 0.7f),
-                                static_cast<uint8_t>(color.g * 0.7f),
-                                static_cast<uint8_t>(color.b * 0.7f));
+                                const uint8_t blockId = static_cast<uint8_t>(key & 0xffu);
+                                const bool seaSurfaceWater = (key & 0x100u) != 0;
+                                const BlockColor baseColor = getBlockColor(blockId);
+                                BlockColor color = baseColor;
+                                if (axis == 1 && positive) {
+                                    color = {
+                                        static_cast<uint8_t>(std::min(255, baseColor.r + 20)),
+                                        static_cast<uint8_t>(std::min(255, baseColor.g + 20)),
+                                        static_cast<uint8_t>(std::min(255, baseColor.b + 20))
+                                    };
+                                } else {
+                                    const float shade = axis == 1 ? 0.5f : (axis == 2 ? 0.8f : 0.7f);
+                                    color = {
+                                        static_cast<uint8_t>(baseColor.r * shade),
+                                        static_cast<uint8_t>(baseColor.g * shade),
+                                        static_cast<uint8_t>(baseColor.b * shade)
+                                    };
+                                }
+
+                                const float planePosition = static_cast<float>(plane * scale);
+                                const float u0 = static_cast<float>(u * scale);
+                                const float v0 = static_cast<float>(v * scale);
+                                const float u1 = static_cast<float>((u + height) * scale);
+                                const float v1 = static_cast<float>((v + width) * scale);
+                                const auto emitVertex = [&](float uPosition, float vPosition) {
+                                    float px = axis == 0 ? planePosition : uPosition;
+                                    float py = axis == 1 ? planePosition : (axis == 2 ? vPosition : uPosition);
+                                    float pz = axis == 2 ? planePosition : vPosition;
+                                    if (seaSurfaceWater) {
+                                        py = std::min(py, static_cast<float>(SEA_LEVEL + 1 - chunkY * 16));
+                                    }
+                                    result->push_back({ px, py, pz, color.r, color.g, color.b });
+                                };
+                                emitVertex(u0, v0);
+                                emitVertex(u1, v0);
+                                emitVertex(u1, v1);
+                                emitVertex(u0, v1);
+                                v += width;
+                            }
                         }
                     }
                 }
@@ -423,10 +490,27 @@ bool Chunk::loadFromFile(const std::filesystem::path& saveFolder) {
         delete[] blocksArray;
         blocksArray = nullptr;
         isAllAir = true;
+        occupiedBounds = {};
     } else {
         if (blocksArray == nullptr) blocksArray = new uint8_t[loadedBlocks.size()];
         std::copy(loadedBlocks.begin(), loadedBlocks.end(), blocksArray);
         isAllAir = false;
+        occupiedBounds.empty = false;
+        occupiedBounds.minX = occupiedBounds.minY = occupiedBounds.minZ = 15;
+        occupiedBounds.maxX = occupiedBounds.maxY = occupiedBounds.maxZ = 0;
+        for (int y = 0; y < 16; ++y) {
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    if (blocksArray[x + z * 16 + y * 256] == 0) continue;
+                    occupiedBounds.minX = static_cast<uint8_t>(std::min<int>(occupiedBounds.minX, x));
+                    occupiedBounds.minY = static_cast<uint8_t>(std::min<int>(occupiedBounds.minY, y));
+                    occupiedBounds.minZ = static_cast<uint8_t>(std::min<int>(occupiedBounds.minZ, z));
+                    occupiedBounds.maxX = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxX, x));
+                    occupiedBounds.maxY = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxY, y));
+                    occupiedBounds.maxZ = static_cast<uint8_t>(std::max<int>(occupiedBounds.maxZ, z));
+                }
+            }
+        }
     }
     setDirty(true);
     return true;

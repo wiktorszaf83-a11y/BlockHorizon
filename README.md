@@ -36,12 +36,12 @@ minimize.
 
 ## World generation
 
-The seeded generator streams chunks radially around the player, prioritizing
+The seeded generator streams a square of horizontal chunk columns around the player, prioritizing
 generation and LOD meshing by squared player distance on a dynamic `std::jthread`
 worker pool. The main thread commits up to eight generated chunks and six
 completed mesh builds per frame. Domain-warped Perlin FBM drives varied terrain,
 biomes, ores, caves, and rivers; trees and villages are placed deterministically
-across chunk borders. Chunks outside the active circular radius are unloaded and
+across chunk borders. Chunks outside the active square radius are unloaded and
 stored as voxel arrays in each world's `chunks` directory. World metadata and
 the player/camera state are stored in `world.dat` and `world.meta`.
 
@@ -50,10 +50,10 @@ depth attachments, graphics pipeline, and per-frame command/synchronization
 resources. It ranks compatible physical devices by GPU class, device-local
 memory, and image-size capability, rejecting CPU devices whenever a non-CPU
 device is available; the selected device is logged at startup. Swapchain
-resources are recreated when the window size changes. Chunk meshes are built
-asynchronously at three distance-based detail levels and rendered through
-Vulkan GPU pipelines and buffers (no CPU pixel-buffer renderer).
-The renderer uses frustum and temporal GPU occlusion culling, front-to-back
-chunk ordering, depth testing, and neighbor-face removal. The window title
-periodically reports FPS, visible/total chunks, draw calls, and rendered
-vertices.
+resources are recreated when the window size changes. Each 16x16x16 vertical
+section is greedily meshed and rendered with shared indexed buffers. The
+renderer uses tight occupied-block bounds, front-to-back ordering, depth
+testing, neighbor-face removal, and non-blocking temporal GPU occlusion queries
+to skip hidden sections while the camera and world remain unchanged. The window
+title reports FPS, frame time, drawn/frustum sections, loaded horizontal
+columns, draw calls, and rendered vertices.

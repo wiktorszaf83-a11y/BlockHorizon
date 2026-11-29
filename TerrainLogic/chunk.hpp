@@ -15,6 +15,16 @@ struct Vertex {
     uint8_t r, g, b;
 };
 
+struct ChunkBounds {
+    uint8_t minX = 0;
+    uint8_t minY = 0;
+    uint8_t minZ = 0;
+    uint8_t maxX = 15;
+    uint8_t maxY = 15;
+    uint8_t maxZ = 15;
+    bool empty = true;
+};
+
 class World;
 
 class Chunk {
@@ -23,6 +33,7 @@ class Chunk {
         uint16_t nonAirBlockCount;
         int64_t chunkX, chunkY, chunkZ;
         bool isAllAir;
+        ChunkBounds occupiedBounds;
         mutable std::shared_mutex blocksMutex;
 
         std::array<std::shared_ptr<const std::vector<Vertex>>, 3> meshes{};
@@ -42,6 +53,7 @@ class Chunk {
         bool loadFromFile(const std::filesystem::path& saveFolder);
         
         bool getIsAllAir() const;
+        ChunkBounds getOccupiedBounds() const;
 
         uint8_t getBlock(uint16_t blockCoordinates) const;
         void setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t newBlockId);

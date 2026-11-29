@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -62,6 +63,31 @@ bool validMetadata(const WorldSaveMetadata& metadata)
         std::isfinite(metadata.playerZ) && std::isfinite(metadata.cameraYaw) &&
         std::isfinite(metadata.cameraPitch);
 }
+}
+
+size_t World::getLoadedColumnCount() const
+{
+    struct ColumnPos {
+        int64_t x;
+        int64_t z;
+        bool operator==(const ColumnPos&) const = default;
+    };
+    struct ColumnPosHash {
+        size_t operator()(const ColumnPos& position) const {
+            return std::hash<int64_t>{}(position.x) ^
+                (std::hash<int64_t>{}(position.z) << 1);
+        }
+    };
+    std::shared_lock<std::shared_mutex> lock(chunkMutex);
+    std::unordered_set<ColumnPos, ColumnPosHash> columns;
+    columns.reserve(chunks.size());
+    for (const auto& entry : chunks) columns.insert({ entry.first.x, entry.first.z });
+    return columns.size();
+}
+
+uint64_t World::getVisibilityRevision() const
+{
+    return visibilityRevision.load(std::memory_order_relaxed);
 }
 
 World::World()
@@ -152,14 +178,14 @@ void World::unloadChunksOutsideRadius(
     int radius,
     const std::filesystem::path& chunkSaveDirectory)
 {
-    const int64_t radiusSquared = static_cast<int64_t>(radius) * radius;
+    const int64_t effectiveRadius = std::max<int64_t>(0, radius);
     std::vector<std::shared_ptr<Chunk>> removedChunks;
     {
         std::lock_guard<std::mutex> lock(generationMutex);
         for (auto it = generationTokens.begin(); it != generationTokens.end();) {
             const int64_t dx = it->first.x - centerX;
             const int64_t dz = it->first.z - centerZ;
-            if (dx * dx + dz * dz > radiusSquared) {
+            if (std::llabs(dx) > effectiveRadius || std::llabs(dz) > effectiveRadius) {
                 it->second->store(true);
                 it = generationTokens.erase(it);
             } else {
@@ -167,11 +193,12 @@ void World::unloadChunksOutsideRadius(
             }
         }
         completedChunks.erase(
-            std::remove_if(completedChunks.begin(), completedChunks.end(), [centerX, centerZ, radiusSquared](
+            std::remove_if(completedChunks.begin(), completedChunks.end(), [centerX, centerZ, effectiveRadius](
                 const GeneratedChunk& generated) {
                 const int64_t dx = generated.position.x - centerX;
                 const int64_t dz = generated.position.z - centerZ;
-                return generated.cancellation->load() || dx * dx + dz * dz > radiusSquared;
+                return generated.cancellation->load() ||
+                    std::llabs(dx) > effectiveRadius || std::llabs(dz) > effectiveRadius;
             }),
             completedChunks.end());
     }
@@ -180,7 +207,7 @@ void World::unloadChunksOutsideRadius(
         for (auto it = chunks.begin(); it != chunks.end();) {
             const int64_t dx = it->first.x - centerX;
             const int64_t dz = it->first.z - centerZ;
-            if (dx * dx + dz * dz <= radiusSquared) {
+            if (std::llabs(dx) <= effectiveRadius && std::llabs(dz) <= effectiveRadius) {
                 ++it;
                 continue;
             }
@@ -199,6 +226,7 @@ void World::unloadChunksOutsideRadius(
             it = chunks.erase(it);
         }
     }
+    if (!removedChunks.empty()) visibilityRevision.fetch_add(1, std::memory_order_relaxed);
     for (const std::shared_ptr<Chunk>& chunk : removedChunks) chunk->saveToFile(chunkSaveDirectory);
 }
 
@@ -476,6 +504,7 @@ void World::setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, u
     chunk->setBlock(static_cast<uint8_t>(globalX & 15), static_cast<uint8_t>(globalY & 15),
                     static_cast<uint8_t>(globalZ & 15), newBlockId);
     chunk->setDirty(true);
+    visibilityRevision.fetch_add(1, std::memory_order_relaxed);
     if ((globalX & 15) == 0) {
         auto neighbor = getChunkShared((globalX >> 4) - 1, globalY >> 4, globalZ >> 4);
         if (neighbor != nullptr) neighbor->setDirty(true);

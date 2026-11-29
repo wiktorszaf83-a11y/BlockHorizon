@@ -51,14 +51,17 @@ void collectWorldMeshes(
     int renderDistance,
     const Matrix4& viewProjection,
     std::vector<Vertex>& vertices,
+    std::vector<uint32_t>& indices,
     std::vector<ChunkDrawRange>& ranges,
-    WorldRenderStats& stats) {
+    WorldRenderStats& stats,
+    const std::unordered_map<ChunkPos, bool, ChunkPosHash>& occlusionResults) {
     vertices.clear();
+    indices.clear();
     ranges.clear();
     stats = {};
     if (world == nullptr) return;
     world->rethrowWorkerError();
-    stats.totalChunks = world->getChunkCount();
+    stats.totalLoaded = world->getLoadedColumnCount();
 
     Frustum cameraFrustum;
     cameraFrustum.calculateFrustum(viewProjection);
@@ -74,9 +77,7 @@ void collectWorldMeshes(
             const int64_t dx = x - playerChunkX;
             const int64_t dz = z - playerChunkZ;
             const int64_t distanceSquared = dx * dx + dz * dz;
-            if (distanceSquared <= static_cast<int64_t>(renderDistance) * renderDistance) {
-                horizontalChunks.push_back({ x, z, distanceSquared });
-            }
+            horizontalChunks.push_back({ x, z, distanceSquared });
         }
     }
     std::sort(horizontalChunks.begin(), horizontalChunks.end(), [](const HorizontalChunk& left, const HorizontalChunk& right) {
@@ -108,14 +109,16 @@ void collectWorldMeshes(
                 const float offsetX = static_cast<float>(chunkX * 16);
                 const float offsetY = static_cast<float>(chunkY * 16);
                 const float offsetZ = static_cast<float>(chunkZ * 16);
-                if (!cameraFrustum.isAabbInFrustum(
-                    offsetX, offsetY, offsetZ,
-                    offsetX + 16.0f, offsetY + 16.0f, offsetZ + 16.0f)) {
-                    continue;
-                }
-
                 std::shared_ptr<Chunk> chunk = world->getChunkShared(chunkX, chunkY, chunkZ);
                 if (chunk == nullptr || chunk->getIsAllAir()) continue;
+                const ChunkBounds bounds = chunk->getOccupiedBounds();
+                if (bounds.empty || !cameraFrustum.isAabbInFrustum(
+                    offsetX + bounds.minX, offsetY + bounds.minY, offsetZ + bounds.minZ,
+                    offsetX + bounds.maxX + 1.0f, offsetY + bounds.maxY + 1.0f,
+                    offsetZ + bounds.maxZ + 1.0f)) {
+                    continue;
+                }
+                ++stats.frustumSections;
 
                 const int64_t ringDistance = std::max(
                     std::llabs(chunkX - playerChunkX),
@@ -140,6 +143,9 @@ void collectWorldMeshes(
                     }
                 }
                 if (mesh == nullptr || mesh->empty()) continue;
+                const ChunkPos chunkPosition{ chunkX, chunkY, chunkZ };
+                const auto occlusion = occlusionResults.find(chunkPosition);
+                if (occlusion != occlusionResults.end() && occlusion->second) continue;
 
                 const float centerX = offsetX + 8.0f;
                 const float centerY = offsetY + 8.0f;
@@ -168,16 +174,17 @@ void collectWorldMeshes(
         if (mesh.size() % 4 != 0) {
             throw std::logic_error("Chunk mesh contains a partial quad.");
         }
-        const size_t triangleVertexCount = mesh.size() / 4 * 6;
         const size_t maxVertexCount = std::numeric_limits<uint32_t>::max();
-        if (triangleVertexCount > maxVertexCount ||
-            vertices.size() > maxVertexCount - triangleVertexCount) {
+        const size_t indexCount = mesh.size() / 4 * 6;
+        if (mesh.size() > maxVertexCount || indexCount > maxVertexCount ||
+            vertices.size() > maxVertexCount - mesh.size() ||
+            indices.size() > maxVertexCount - indexCount) {
             throw std::length_error("Visible world mesh exceeds Vulkan's vertex index range.");
         }
 
         ranges.push_back({
-            static_cast<uint32_t>(vertices.size()),
-            static_cast<uint32_t>(triangleVertexCount),
+            static_cast<uint32_t>(indices.size()),
+            static_cast<uint32_t>(indexCount),
             static_cast<float>(visible.chunkX * 16),
             static_cast<float>(visible.chunkY * 16),
             static_cast<float>(visible.chunkZ * 16),
@@ -186,16 +193,16 @@ void collectWorldMeshes(
             visible.chunkZ
         });
         for (size_t face = 0; face < mesh.size(); face += 4) {
-            vertices.push_back(mesh[face]);
-            vertices.push_back(mesh[face + 1]);
-            vertices.push_back(mesh[face + 2]);
-            vertices.push_back(mesh[face + 2]);
-            vertices.push_back(mesh[face + 3]);
-            vertices.push_back(mesh[face]);
+            const uint32_t baseVertex = static_cast<uint32_t>(vertices.size());
+            vertices.insert(vertices.end(), mesh.begin() + face, mesh.begin() + face + 4);
+            indices.insert(indices.end(), {
+                baseVertex, baseVertex + 1, baseVertex + 2,
+                baseVertex + 2, baseVertex + 3, baseVertex
+            });
         }
     }
 
-    stats.visibleChunks = ranges.size();
+    stats.drawnSections = ranges.size();
     stats.drawCalls = ranges.size();
     stats.renderedVertices = vertices.size();
 }

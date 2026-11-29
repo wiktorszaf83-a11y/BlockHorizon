@@ -601,9 +601,7 @@ void TerrainGenerator::generateFlatWorld(
             const int64_t dx = x - playerChunkX;
             const int64_t dz = z - playerChunkZ;
             const int64_t distanceSquared = dx * dx + dz * dz;
-            if (distanceSquared <= static_cast<int64_t>(renderDistance) * renderDistance) {
-                columns.push_back({ x, z, distanceSquared });
-            }
+            columns.push_back({ x, z, distanceSquared });
         }
     }
     std::sort(columns.begin(), columns.end(), [](const PendingColumn& left, const PendingColumn& right) {
