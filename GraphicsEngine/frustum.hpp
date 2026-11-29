@@ -1,13 +1,14 @@
 #pragma once
 #include <cmath>
+#include "math.hpp"
 
 struct Plane {
     float a, b, c, d;
     void normalize() {
         float mag = std::sqrt(a * a + b * b + c * c);
+        if (mag == 0.0f) return;
         a /= mag; b /= mag; c /= mag; d /= mag;
     }
-    // Zwraca odległość punktu od płaszczyzny
     float distanceToPoint(float x, float y, float z) const {
         return a * x + b * y + c * z + d;
     }
@@ -18,9 +19,7 @@ private:
     Plane planes[6];
 
 public:
-    // Pobiera aktualne dane z OpenGL i oblicza kąt widzenia
-    void calculateFrustum();
+    void calculateFrustum(const Matrix4& viewProjection);
 
-    // Sprawdza, czy kula (środek chunka + jego promień) mieści się w kamerze
     bool isSphereInFrustum(float x, float y, float z, float radius) const;
 };

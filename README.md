@@ -1,1 +1,30 @@
-TODO: README
+# BlockHorizon
+
+BlockHorizon is a C++23 voxel terrain demo. SFML provides the window and input
+events; all world rendering is performed with Vulkan.
+
+## Requirements
+
+- Windows 10 or later
+- CMake 3.15 or later
+- Visual Studio 2022 with the C++ desktop workload
+- Vulkan SDK 1.3 or later, including `glslc`
+- SFML 3.1 or later (the default CMake lookup path is `C:/Dev/SFML-3.1.0`)
+
+Set `SFML_DIR` if SFML is installed elsewhere. CMake discovers Vulkan through
+the SDK and compiles the GLSL shaders to SPIR-V as part of the build.
+
+## Build
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Debug
+```
+
+Run `build/Debug/BlockHorizon.exe` from the directory where you want the
+`saves/world1` world data to be stored. Use WASD to move, the mouse to look,
+Space/Shift to move vertically, and Escape to exit.
+
+The renderer creates a Vulkan instance, Win32 surface, device, swapchain,
+depth attachments, graphics pipeline, and per-frame command/synchronization
+resources. Swapchain resources are recreated when the window size changes.

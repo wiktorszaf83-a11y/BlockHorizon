@@ -1,5 +1,4 @@
 
-#include <SFML/Graphics/Color.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
@@ -81,7 +80,7 @@ void Chunk::buildMesh(World* world) {
         return;
     }
 
-    // POBIERAMY SĄSIADÓW RAZ (Ogromna oszczędność procesora)
+    // Cache neighbor chunks to avoid repeated world lookups.
     Chunk* neighborYP = world->getChunkSafe(chunkX, chunkY + 1, chunkZ);
     Chunk* neighborYM = world->getChunkSafe(chunkX, chunkY - 1, chunkZ);
     Chunk* neighborZP = world->getChunkSafe(chunkX, chunkY, chunkZ + 1);
@@ -96,10 +95,10 @@ void Chunk::buildMesh(World* world) {
                 uint8_t blockId = getBlockId(x, y, z);
                 if (blockId == 0) continue;
 
-                sf::Color baseColor = getBlockColor(blockId);
+                BlockColor baseColor = getBlockColor(blockId);
                 float gx = x, gy = y, gz = z;
 
-                // --- GÓRNA ŚCIANKA (+Y) ---
+                // Top face
                 bool drawTop = false;
                 if (y == 15) drawTop = (neighborYP == nullptr || neighborYP->getBlockId(x, 0, z) == 0);
                 else         drawTop = (getBlockId(x, y + 1, z) == 0);
@@ -110,7 +109,7 @@ void Chunk::buildMesh(World* world) {
                     mesh.push_back({ gx + 1, gy + 1, gz, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
                 }
 
-                // --- DOLNA ŚCIANKA (-Y) ---
+                // Bottom face
                 bool drawBottom = false;
                 if (y == 0) drawBottom = (neighborYM == nullptr || neighborYM->getBlockId(x, 15, z) == 0);
                 else        drawBottom = (getBlockId(x, y - 1, z) == 0);
@@ -121,7 +120,7 @@ void Chunk::buildMesh(World* world) {
                     mesh.push_back({ gx + 1, gy, gz + 1, r, g, b }); mesh.push_back({ gx, gy, gz + 1, r, g, b });
                 }
 
-                // --- PRZEDNIA ŚCIANKA (+Z) ---
+                // Front face
                 bool drawFront = false;
                 if (z == 15) drawFront = (neighborZP == nullptr || neighborZP->getBlockId(x, y, 0) == 0);
                 else         drawFront = (getBlockId(x, y, z + 1) == 0);
@@ -132,7 +131,7 @@ void Chunk::buildMesh(World* world) {
                     mesh.push_back({ gx + 1, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz + 1, r, g, b });
                 }
 
-                // --- TYLNA ŚCIANKA (-Z) ---
+                // Back face
                 bool drawBack = false;
                 if (z == 0) drawBack = (neighborZM == nullptr || neighborZM->getBlockId(x, y, 15) == 0);
                 else        drawBack = (getBlockId(x, y, z - 1) == 0);
@@ -143,7 +142,7 @@ void Chunk::buildMesh(World* world) {
                     mesh.push_back({ gx, gy + 1, gz, r, g, b }); mesh.push_back({ gx + 1, gy + 1, gz, r, g, b });
                 }
 
-                // --- LEWA ŚCIANKA (-X) ---
+                // Left face
                 bool drawLeft = false;
                 if (x == 0) drawLeft = (neighborXM == nullptr || neighborXM->getBlockId(15, y, z) == 0);
                 else        drawLeft = (getBlockId(x - 1, y, z) == 0);
@@ -154,7 +153,7 @@ void Chunk::buildMesh(World* world) {
                     mesh.push_back({ gx, gy + 1, gz + 1, r, g, b }); mesh.push_back({ gx, gy + 1, gz, r, g, b });
                 }
 
-                // --- PRAWA ŚCIANKA (+X) ---
+                // Right face
                 bool drawRight = false;
                 if (x == 15) drawRight = (neighborXP == nullptr || neighborXP->getBlockId(0, y, z) == 0);
                 else         drawRight = (getBlockId(x + 1, y, z) == 0);
@@ -171,20 +170,20 @@ void Chunk::buildMesh(World* world) {
 }
 
 void Chunk::saveToFile(const std::string& saveFolder) {
-    // Upewniamy się, że folder istnieje
+    // Ensure the save directory exists.
     std::filesystem::create_directories(saveFolder);
 
-    // Nazwa pliku np. "chunk_1_0_-2.bin"
+    // Name files with their chunk coordinates.
     std::string filename = saveFolder + "/chunk_" + std::to_string(chunkX) + "_"
         + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
 
     std::ofstream out(filename, std::ios::binary);
     if (!out) return;
 
-    // Zapisujemy najpierw informację, czy chunk jest tylko powietrzem
+    // Store whether the chunk contains only air.
     out.write(reinterpret_cast<const char*>(&isAllAir), sizeof(bool));
 
-    // Jeśli nie jest powietrzem, zrzucamy całą tablicę bloków (4096 bajtów)
+    // Write the block data for non-empty chunks.
     if (!isAllAir && blocksArray != nullptr) {
         out.write(reinterpret_cast<const char*>(blocksArray), 4096);
     }
@@ -196,14 +195,14 @@ bool Chunk::loadFromFile(const std::string& saveFolder) {
         + std::to_string(chunkY) + "_" + std::to_string(chunkZ) + ".bin";
 
     std::ifstream in(filename, std::ios::binary);
-    if (!in) return false; // Plik nie istnieje - trzeba wygenerować teren!
+    if (!in) return false;
 
     in.read(reinterpret_cast<char*>(&isAllAir), sizeof(bool));
 
     if (!isAllAir) {
         if (blocksArray == nullptr) blocksArray = new uint8_t[4096];
         in.read(reinterpret_cast<char*>(blocksArray), 4096);
-        // Przeliczamy ile jest bloków (do zmiennej nonAirBlockCount)
+        // Recount the non-air blocks.
         nonAirBlockCount = 0;
         for (int i = 0; i < 4096; i++) {
             if (blocksArray[i] != 0) nonAirBlockCount++;

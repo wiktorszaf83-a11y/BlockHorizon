@@ -13,7 +13,7 @@ set(BH_DEFAULT_SFML_ROOT "C:/Dev/SFML-3.1.0")
 set(CMAKE_CXX_STANDARD ${BH_REQUIRED_CXX_STANDARD})
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-message(STATUS "BlockHorizon: required C++${BH_REQUIRED_CXX_STANDARD}, SFML ${BH_REQUIRED_SFML_VERSION}, Vulkan >= ${BH_REQUIRED_VULKAN_MIN_VERSION}")
+message(STATUS "BlockHorizon: C++${BH_REQUIRED_CXX_STANDARD}, SFML ${BH_REQUIRED_SFML_VERSION}, Vulkan >= ${BH_REQUIRED_VULKAN_MIN_VERSION}")
 
 if(NOT DEFINED SFML_DIR AND EXISTS "${BH_DEFAULT_SFML_ROOT}/lib/cmake/SFML")
     set(SFML_DIR "${BH_DEFAULT_SFML_ROOT}/lib/cmake/SFML")
@@ -41,14 +41,7 @@ if(NOT SFML_VERSION VERSION_EQUAL BH_REQUIRED_SFML_VERSION)
     )
 endif()
 
-find_package(Vulkan ${BH_REQUIRED_VULKAN_MIN_VERSION} QUIET)
-
-if(NOT Vulkan_FOUND)
-    message(FATAL_ERROR
-        "Could not find Vulkan SDK in required version >= ${BH_REQUIRED_VULKAN_MIN_VERSION}.\n"
-        "Install the LunarG Vulkan SDK and set the VULKAN_SDK environment variable (e.g. C:/VulkanSDK/1.4.363.1)."
-    )
-endif()
+find_package(Vulkan ${BH_REQUIRED_VULKAN_MIN_VERSION} REQUIRED)
 
 find_program(GLSLC_EXECUTABLE glslc
     HINTS
@@ -92,34 +85,36 @@ target_link_libraries(BlockHorizon PRIVATE
     Vulkan::Vulkan
 )
 
-file(GLOB SHADER_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.vert"
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.frag"
+set(SHADER_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.frag"
 )
 
-if(SHADER_SOURCES)
-    set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
-    file(MAKE_DIRECTORY "${SHADER_OUTPUT_DIR}")
-    set(SPIRV_SHADERS "")
+set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${SHADER_OUTPUT_DIR}")
+set(SPIRV_SHADERS "")
 
-    foreach(SHADER ${SHADER_SOURCES})
-        get_filename_component(SHADER_NAME ${SHADER} NAME)
-        set(SPIRV "${SHADER_OUTPUT_DIR}/${SHADER_NAME}.spv")
-        add_custom_command(
-            OUTPUT "${SPIRV}"
-            COMMAND "${GLSLC_EXECUTABLE}" "${SHADER}" -o "${SPIRV}"
-            DEPENDS "${SHADER}"
-            COMMENT "Compiling shader ${SHADER_NAME} to SPIR-V"
-            VERBATIM
-        )
-        list(APPEND SPIRV_SHADERS "${SPIRV}")
-    endforeach()
+foreach(SHADER ${SHADER_SOURCES})
+    get_filename_component(SHADER_NAME "${SHADER}" NAME)
+    set(SPIRV "${SHADER_OUTPUT_DIR}/${SHADER_NAME}.spv")
+    add_custom_command(
+        OUTPUT "${SPIRV}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.0 "${SHADER}" -o "${SPIRV}"
+        DEPENDS "${SHADER}"
+        COMMENT "Compiling shader ${SHADER_NAME} to SPIR-V"
+        VERBATIM
+    )
+    list(APPEND SPIRV_SHADERS "${SPIRV}")
+endforeach()
 
-    add_custom_target(Shaders ALL DEPENDS ${SPIRV_SHADERS})
-    add_dependencies(BlockHorizon Shaders)
-endif()
+add_custom_target(Shaders ALL DEPENDS ${SPIRV_SHADERS})
+add_dependencies(BlockHorizon Shaders)
+target_compile_definitions(BlockHorizon PRIVATE
+    BLOCKHORIZON_SHADER_DIR="${SHADER_OUTPUT_DIR}"
+)
 
 if(WIN32)
+    target_link_libraries(BlockHorizon PRIVATE user32)
     add_custom_command(TARGET BlockHorizon POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE:SFML::Window>"
