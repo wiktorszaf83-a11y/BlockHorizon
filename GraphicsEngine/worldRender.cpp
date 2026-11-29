@@ -1,88 +1,91 @@
 #include "worldRender.hpp"
-#include "world.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
 #include "chunk.hpp"
 #include "world.hpp"
-#include <SFML/OpenGL.hpp>
-#include <SFML/Graphics/Color.hpp>
-#include <cstddef>
-#include "frustum.hpp"
 
-// Funkcja przypisująca kolory do Twoich ID bloków z BlockRegistry
-sf::Color getBlockColor(uint8_t blockId) {
+BlockColor getBlockColor(uint8_t blockId) {
     switch (blockId) {
-    case 0: return sf::Color::Transparent;        // AirBlock
-    case 1: return sf::Color(101, 67, 33);        // DirtBlock (Ciemny brązowy)
-    case 2: return sf::Color(86, 176, 0);         // GrassBlock (Żywy zielony)
-    case 3: return sf::Color(128, 128, 128);      // StoneBlock (Szary)
-    case 4: return sf::Color(100, 100, 100);      // CobblestoneBlock (Ciemniejszy szary)
-    case 5: return sf::Color::Transparent;        // Air
-    case 6: return sf::Color(170, 142, 85);       // GrassPathBlock (Wydeptana ścieżka)
-    case 7: return sf::Color(219, 209, 159);      // SandBlock (Piaskowy żółty)
-    case 8: return sf::Color(164, 168, 184);      // ClayBlock (Jasny szaro-niebieski)
-    case 9: return sf::Color(136, 126, 126);      // GravelBlock (Żwirowy)
-    case 10: return sf::Color(35, 137, 218, 200); // WaterBlock (Niebieski, lekko przezroczysty)
-    case 11: return sf::Color(207, 16, 32);       // LavaBlock (Gorąca czerwień)
-    case 12: return sf::Color(63, 42, 20);        // WoodBlock (Ciemne drewno - pień)
-    case 13: return sf::Color(34, 139, 34);       // LeavesBlock (Ciemnozielone liście)
-    case 14: return sf::Color(101, 67, 33);       // FenceBlock (Kolor drewna)
-    case 15: return sf::Color(133, 94, 66);       // Door (Jasne drewno)
-        
-    default: return sf::Color::Magenta; // Błąd / Brak koloru (Różowy, żeby od razu rzucał się w oczy!)
+    case 0: return { 0, 0, 0 };
+    case 1: return { 101, 67, 33 };
+    case 2: return { 86, 176, 0 };
+    case 3: return { 128, 128, 128 };
+    case 4: return { 100, 100, 100 };
+    case 5: return { 0, 0, 0 };
+    case 6: return { 170, 142, 85 };
+    case 7: return { 219, 209, 159 };
+    case 8: return { 164, 168, 184 };
+    case 9: return { 136, 126, 126 };
+    case 10: return { 35, 137, 218 };
+    case 11: return { 207, 16, 32 };
+    case 12: return { 63, 42, 20 };
+    case 13: return { 34, 139, 34 };
+    case 14: return { 101, 67, 33 };
+    case 15: return { 133, 94, 66 };
+    default: return { 255, 0, 255 };
     }
 }
 
-
-void drawWorld(World* world, int64_t playerCX, int64_t playerCZ, int renderDistance) {
+void collectWorldMeshes(
+    World* world,
+    int64_t playerChunkX,
+    int64_t playerChunkZ,
+    int renderDistance,
+    const Matrix4& viewProjection,
+    std::vector<Vertex>& vertices,
+    std::vector<ChunkDrawRange>& ranges) {
+    vertices.clear();
+    ranges.clear();
     if (world == nullptr) return;
 
-    // 1. OBLICZAMY CO WIDZI KAMERA W TEJ KLATCE
     Frustum cameraFrustum;
-    cameraFrustum.calculateFrustum();
+    cameraFrustum.calculateFrustum(viewProjection);
 
-    // 2. TWORZYMY ZMIENNĄ DO STATYSTYK (Żebyś widział różnicę)
-    int chunksDrawn = 0;
-
-    for (int64_t cx = playerCX - renderDistance; cx <= playerCX + renderDistance; ++cx) {
-        for (int64_t cz = playerCZ - renderDistance; cz <= playerCZ + renderDistance; ++cz) {
-            for (int cy = -1; cy < 6; ++cy) {
-
-                // --- FRUSTUM CULLING (Magia optymalizacji!) ---
-                // Obliczamy środek aktualnego chunka
-                float chunkCenterX = (cx * 16.0f) + 8.0f;
-                float chunkCenterY = (cy * 16.0f) + 8.0f;
-                float chunkCenterZ = (cz * 16.0f) + 8.0f;
-
-                // Promień chunka to ~13.85f
-                if (!cameraFrustum.isSphereInFrustum(chunkCenterX, chunkCenterY, chunkCenterZ, 13.85f)) {
-                    continue; // Chunk jest za nami lub daleko z boku - pomijamy CAŁE rysowanie!
+    for (int64_t chunkX = playerChunkX - renderDistance; chunkX <= playerChunkX + renderDistance; ++chunkX) {
+        for (int64_t chunkZ = playerChunkZ - renderDistance; chunkZ <= playerChunkZ + renderDistance; ++chunkZ) {
+            for (int chunkY = -1; chunkY < 6; ++chunkY) {
+                const float offsetX = static_cast<float>(chunkX * 16);
+                const float offsetY = static_cast<float>(chunkY * 16);
+                const float offsetZ = static_cast<float>(chunkZ * 16);
+                if (!cameraFrustum.isSphereInFrustum(offsetX + 8.0f, offsetY + 8.0f, offsetZ + 8.0f, 13.85f)) {
+                    continue;
                 }
 
-                Chunk* currentChunk = world->getChunkSafe(cx, cy, cz);
-                if (currentChunk == nullptr || currentChunk->getIsAllAir()) continue;
+                Chunk* chunk = world->getChunkSafe(chunkX, chunkY, chunkZ);
+                if (chunk == nullptr || chunk->getIsAllAir()) continue;
+                if (chunk->isDirty()) chunk->buildMesh(world);
 
-                if (currentChunk->isDirty()) {
-                    currentChunk->buildMesh(world);
-                }
-
-                const std::vector<Vertex>& mesh = currentChunk->getMesh();
+                const std::vector<Vertex>& mesh = chunk->getMesh();
                 if (mesh.empty()) continue;
-
-                chunksDrawn++; // Liczymy, ile chunków faktycznie trafia na ekran
-
-                glPushMatrix();
-                glTranslatef(cx * 16.0f, cy * 16.0f, cz * 16.0f);
-
-                glBegin(GL_QUADS);
-                for (size_t i = 0; i < mesh.size(); ++i) {
-                    const Vertex& v = mesh[i];
-                    glColor3ub(v.r, v.g, v.b);
-                    glVertex3f(v.x, v.y, v.z);
+                if (mesh.size() % 4 != 0) {
+                    throw std::logic_error("Chunk mesh contains a partial quad.");
                 }
-                glEnd();
+                const size_t triangleVertexCount = mesh.size() / 4 * 6;
+                const size_t maxVertexCount = std::numeric_limits<uint32_t>::max();
+                if (triangleVertexCount > maxVertexCount ||
+                    vertices.size() > maxVertexCount - triangleVertexCount) {
+                    throw std::length_error("Visible world mesh exceeds Vulkan's vertex index range.");
+                }
 
-                glPopMatrix();
+                ranges.push_back({
+                    static_cast<uint32_t>(vertices.size()),
+                    static_cast<uint32_t>(triangleVertexCount),
+                    offsetX,
+                    offsetY,
+                    offsetZ
+                });
+                for (size_t face = 0; face < mesh.size(); face += 4) {
+                    vertices.push_back(mesh[face]);
+                    vertices.push_back(mesh[face + 1]);
+                    vertices.push_back(mesh[face + 2]);
+                    vertices.push_back(mesh[face + 2]);
+                    vertices.push_back(mesh[face + 3]);
+                    vertices.push_back(mesh[face]);
+                }
             }
         }
     }
-    Opcjonalnie: printf("Narysowano %d chunkow\n", chunksDrawn);
 }
