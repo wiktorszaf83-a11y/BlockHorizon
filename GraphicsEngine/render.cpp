@@ -1496,33 +1496,25 @@ struct VulkanRenderer::Impl {
     void updateWindowTitle(
         const WorldRenderStats& stats,
         World* world,
-        float frameTimeMs,
-        float cpuDrawMs,
-        float collectMs) {
+        float cpuFrameMs) {
         ++fpsWindowFrames;
         const auto now = std::chrono::steady_clock::now();
         const std::chrono::duration<float> elapsed = now - fpsWindowStart;
         if (elapsed.count() < 1.0f) return;
 
         const uint32_t fps = static_cast<uint32_t>(std::lround(fpsWindowFrames / elapsed.count()));
-        const size_t loadedColumns = world == nullptr ? 0 : world->getLoadedColumnCount();
         char title[512]{};
         std::snprintf(
             title,
             sizeof(title),
-            "BlockHorizon | GPU %s | FPS %u | Frame Time %.2f ms | CPU Draw %.2f ms (Collect %.2f ms) | Drawn/Frustum/Loaded %zu/%zu/%zu | LOD0/1/2 %zu/%zu/%zu | Draw Calls %zu | Verts %zu",
-            selectedDeviceProperties.deviceName,
+            "BlockHorizon | FPS %u | CPU Frame %.2f ms | Drawn/Ready/TotalRAM Chunks %zu/%zu/%zu | LOD0/LODMap Sections %zu/%zu | Vertices %zu",
             fps,
-            frameTimeMs,
-            cpuDrawMs,
-            collectMs,
+            cpuFrameMs,
             stats.drawnSections,
-            stats.frustumSections,
-            loadedColumns,
+            stats.readyChunks,
+            stats.totalRamChunks,
             stats.lod0Sections,
-            stats.lod1Sections,
-            stats.lod2Sections,
-            stats.drawCalls,
+            stats.lod1Sections + stats.lod2Sections,
             stats.renderedVertices);
         SetWindowTextA(window, title);
         fpsWindowFrames = 0;
@@ -1806,6 +1798,9 @@ struct VulkanRenderer::Impl {
             }
             frame.meshGeneration = worldMeshCache.geometryGeneration;
         }
+        for (const CachedChunkMesh& section : worldMeshCache.sections) {
+            section.chunk->markReadyToRender(section.lod, section.mesh);
+        }
         if (!uiVertices.empty()) {
             if (uiVertices.size() > std::numeric_limits<uint32_t>::max()) {
                 throw std::length_error("UI vertex count exceeds Vulkan's draw limit.");
@@ -1837,7 +1832,7 @@ struct VulkanRenderer::Impl {
             worldMeshCache.visibleRanges, uiVertices);
         const float cpuDrawMs = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - frameStart).count();
-        updateWindowTitle(stats, world, frameTimeMs, cpuDrawMs, collectMs);
+        updateWindowTitle(stats, world, cpuDrawMs);
 
         checkVk(vkResetFences(device, 1, &frame.inFlight), "Resetting frame fence");
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

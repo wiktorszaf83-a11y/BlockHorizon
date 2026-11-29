@@ -82,14 +82,12 @@ class World {
             ChunkPos position;
             std::shared_ptr<Chunk> chunk;
             std::shared_ptr<std::atomic_bool> cancellation;
-            std::filesystem::path saveDirectory;
-            bool needsSave;
         };
         std::mutex generationMutex;
         std::unordered_map<ChunkPos, std::shared_ptr<std::atomic_bool>, ChunkPosHash> generationTokens;
         std::deque<GeneratedChunk> completedChunks;
         std::mutex completedMeshesMutex;
-        std::deque<std::pair<std::shared_ptr<Chunk>, int>> completedMeshes;
+        std::deque<std::pair<std::weak_ptr<Chunk>, int>> completedMeshes;
 
         void enqueueWorkerTask(
             WorkerJobType type,
@@ -97,6 +95,7 @@ class World {
             std::shared_ptr<std::atomic_bool> cancellation,
             std::function<void()> execute);
         void runWorker(std::stop_token stopToken);
+        void notifyChunkDataReady(int64_t chunkX, int64_t chunkY, int64_t chunkZ);
 
     public:
         World();
@@ -117,6 +116,7 @@ class World {
             const std::filesystem::path& chunkSaveDirectory);
         size_t getChunkCount() const;
         size_t getLoadedColumnCount() const;
+        size_t getReadyChunkCount() const;
         uint64_t getVisibilityRevision() const;
         bool requestChunkGeneration(
             int64_t chunkX,

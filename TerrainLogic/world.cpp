@@ -85,6 +85,29 @@ size_t World::getLoadedColumnCount() const
     return columns.size();
 }
 
+size_t World::getReadyChunkCount() const
+{
+    struct ColumnPos {
+        int64_t x;
+        int64_t z;
+        bool operator==(const ColumnPos&) const = default;
+    };
+    struct ColumnPosHash {
+        size_t operator()(const ColumnPos& position) const {
+            return std::hash<int64_t>{}(position.x) ^
+                (std::hash<int64_t>{}(position.z) << 1);
+        }
+    };
+    std::shared_lock<std::shared_mutex> lock(chunkMutex);
+    std::unordered_set<ColumnPos, ColumnPosHash> readyColumns;
+    for (const auto& entry : chunks) {
+        if (entry.second->getPipelineState() == ChunkPipelineState::ReadyToRender) {
+            readyColumns.insert({ entry.first.x, entry.first.z });
+        }
+    }
+    return readyColumns.size();
+}
+
 uint64_t World::getVisibilityRevision() const
 {
     return visibilityRevision.load(std::memory_order_relaxed);
@@ -144,6 +167,7 @@ std::shared_ptr<Chunk> World::getChunk(int64_t chunkX, int64_t chunkY, int64_t c
     }
 
     auto newChunk = std::make_shared<Chunk>(chunkX, chunkY, chunkZ);
+    newChunk->setPipelineState(ChunkPipelineState::VoxelDataReady);
     chunks[pos] = newChunk;
     return newChunk;
 }
@@ -180,19 +204,34 @@ void World::getLoadedChunks(
 
 void World::setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared_ptr<Chunk> newChunk)
 {
-    bool inserted = false;
+    bool changed = false;
     {
         std::unique_lock<std::shared_mutex> lock(chunkMutex);
         ChunkPos pos{ chunkX, chunkY, chunkZ };
-        inserted = chunks.emplace(pos, std::move(newChunk)).second;
+        const auto existing = chunks.find(pos);
+        if (existing == chunks.end()) {
+            chunks.emplace(pos, std::move(newChunk));
+            changed = true;
+        } else if (existing->second == newChunk) {
+            return;
+        } else if (existing->second->getPipelineState() == ChunkPipelineState::LoadingOrGenerating) {
+            existing->second = std::move(newChunk);
+            changed = true;
+        }
     }
-    if (!inserted) return;
+    if (!changed) return;
+    notifyChunkDataReady(chunkX, chunkY, chunkZ);
+}
+
+void World::notifyChunkDataReady(int64_t chunkX, int64_t chunkY, int64_t chunkZ)
+{
     auto nx1 = getChunkShared(chunkX + 1, chunkY, chunkZ); if (nx1) nx1->setDirty(true);
     auto nx2 = getChunkShared(chunkX - 1, chunkY, chunkZ); if (nx2) nx2->setDirty(true);
     auto ny1 = getChunkShared(chunkX, chunkY + 1, chunkZ); if (ny1) ny1->setDirty(true);
     auto ny2 = getChunkShared(chunkX, chunkY - 1, chunkZ); if (ny2) ny2->setDirty(true);
     auto nz1 = getChunkShared(chunkX, chunkY, chunkZ + 1); if (nz1) nz1->setDirty(true);
     auto nz2 = getChunkShared(chunkX, chunkY, chunkZ - 1); if (nz2) nz2->setDirty(true);
+    visibilityRevision.fetch_add(1, std::memory_order_relaxed);
 }
 
 void World::unloadChunksOutsideRadius(
@@ -249,8 +288,22 @@ void World::unloadChunksOutsideRadius(
             it = chunks.erase(it);
         }
     }
+    {
+        std::lock_guard<std::mutex> lock(completedMeshesMutex);
+        completedMeshes.erase(
+            std::remove_if(completedMeshes.begin(), completedMeshes.end(), [](const auto& completed) {
+                return completed.first.expired();
+            }),
+            completedMeshes.end());
+    }
     if (!removedChunks.empty()) visibilityRevision.fetch_add(1, std::memory_order_relaxed);
-    for (const std::shared_ptr<Chunk>& chunk : removedChunks) chunk->saveToFile(chunkSaveDirectory);
+    for (const std::shared_ptr<Chunk>& chunk : removedChunks) {
+        const ChunkPipelineState state = chunk->getPipelineState();
+        if (state != ChunkPipelineState::Unloaded &&
+            state != ChunkPipelineState::LoadingOrGenerating) {
+            chunk->saveToFile(chunkSaveDirectory);
+        }
+    }
 }
 
 size_t World::getChunkCount() const
@@ -292,29 +345,73 @@ bool World::requestChunkGeneration(
         if (generationTokens.find(position) != generationTokens.end()) return false;
         generationTokens.emplace(position, cancellation);
     }
+    auto chunk = std::make_shared<Chunk>(position.x, position.y, position.z);
+    chunk->setPipelineState(ChunkPipelineState::LoadingOrGenerating);
+    {
+        std::unique_lock<std::shared_mutex> lock(chunkMutex);
+        if (!chunks.emplace(position, chunk).second) {
+            std::lock_guard<std::mutex> generationLock(generationMutex);
+            generationTokens.erase(position);
+            return false;
+        }
+    }
     try {
+        const std::weak_ptr<Chunk> chunkReference = chunk;
         enqueueWorkerTask(WorkerJobType::ChunkGeneration, distanceSquared, cancellation,
-            [this, position, seed, chunkSaveDirectory, cancellation] {
+            [this, position, seed, chunkSaveDirectory, cancellation, chunkReference] {
                 if (cancellation->load()) return;
-                auto chunk = std::make_shared<Chunk>(position.x, position.y, position.z);
-                const bool needsSave = !chunk->loadFromFile(chunkSaveDirectory);
+                const std::shared_ptr<Chunk> chunk = chunkReference.lock();
+                if (chunk == nullptr) return;
+                const bool loadedChunk = chunk->loadFromFile(chunkSaveDirectory);
+                bool needsSave = !loadedChunk;
                 if (needsSave) {
                     if (!TerrainGenerator::generateChunkData(
                         *chunk, position.x, position.y, position.z, seed, cancellation)) return;
                 }
+                const bool loadedLodMaps = loadedChunk &&
+                    chunk->loadLodMaps(chunkSaveDirectory.parent_path() / "lod");
+                if (!loadedLodMaps) {
+                    chunk->buildLodMaps();
+                    needsSave = true;
+                }
+                if (needsSave) {
+                    chunk->saveToFile(chunkSaveDirectory);
+                    needsSave = false;
+                }
                 if (cancellation->load()) return;
+                chunk->setPipelineState(ChunkPipelineState::VoxelDataReady);
+                notifyChunkDataReady(position.x, position.y, position.z);
                 std::lock_guard<std::mutex> lock(generationMutex);
                 const auto token = generationTokens.find(position);
                 if (token != generationTokens.end() && token->second == cancellation) {
                     completedChunks.push_back({
-                        position, std::move(chunk), cancellation, chunkSaveDirectory, needsSave
+                        position, std::move(chunk), cancellation
                     });
                 }
             });
     } catch (...) {
-        std::lock_guard<std::mutex> lock(generationMutex);
-        generationTokens.erase(position);
+        {
+            std::lock_guard<std::mutex> lock(generationMutex);
+            generationTokens.erase(position);
+        }
+        {
+            std::unique_lock<std::shared_mutex> chunkLock(chunkMutex);
+            const auto existing = chunks.find(position);
+            if (existing != chunks.end() && existing->second == chunk) chunks.erase(existing);
+        }
         throw;
+    }
+    if (cancellation->load()) {
+        {
+            std::lock_guard<std::mutex> lock(generationMutex);
+            generationTokens.erase(position);
+        }
+        {
+            std::unique_lock<std::shared_mutex> chunkLock(chunkMutex);
+            const auto existing = chunks.find(position);
+            if (existing != chunks.end() && existing->second == chunk) chunks.erase(existing);
+        }
+        return false;
     }
     return !cancellation->load();
 }
@@ -338,7 +435,6 @@ size_t World::commitCompletedChunks(size_t maximumPerFrame)
     }
     for (GeneratedChunk& generated : readyChunks) {
         if (!generated.cancellation->load()) {
-            if (generated.needsSave) generated.chunk->saveToFile(generated.saveDirectory);
             setChunk(generated.position.x, generated.position.y, generated.position.z, std::move(generated.chunk));
         }
     }
@@ -348,14 +444,30 @@ size_t World::commitCompletedChunks(size_t maximumPerFrame)
 bool World::requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod, int64_t distanceSquared)
 {
     if (chunk == nullptr) return false;
+    if (lod == 0) {
+        constexpr int64_t cardinalOffsets[4][2]{
+            { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }
+        };
+        for (const auto& offset : cardinalOffsets) {
+            const auto neighbor = getChunkShared(
+                chunk->getChunkX() + offset[0], chunk->getChunkY(), chunk->getChunkZ() + offset[1]);
+            if (neighbor == nullptr) return false;
+            const ChunkPipelineState state = neighbor->getPipelineState();
+            if (state == ChunkPipelineState::Unloaded ||
+                state == ChunkPipelineState::LoadingOrGenerating) return false;
+        }
+    }
     std::shared_ptr<std::atomic_bool> cancellation = chunk->tryBeginMeshBuild(lod);
     if (cancellation == nullptr) return false;
     try {
+        const std::weak_ptr<Chunk> chunkReference = chunk;
         enqueueWorkerTask(WorkerJobType::ChunkLODMeshing, distanceSquared, cancellation,
-            [this, chunk, lod, cancellation] {
+            [this, chunkReference, lod, cancellation] {
+                const std::shared_ptr<Chunk> chunk = chunkReference.lock();
+                if (chunk == nullptr) return;
                 if (chunk->buildMesh(this, lod, cancellation)) {
                     std::lock_guard<std::mutex> lock(completedMeshesMutex);
-                    completedMeshes.emplace_back(chunk, lod);
+                    completedMeshes.emplace_back(chunkReference, lod);
                 }
             });
     } catch (...) {
@@ -367,7 +479,7 @@ bool World::requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod, int64
 
 size_t World::drainCompletedMeshBuilds(size_t maximumPerFrame)
 {
-    std::vector<std::pair<std::shared_ptr<Chunk>, int>> readyMeshes;
+    std::vector<std::pair<std::weak_ptr<Chunk>, int>> readyMeshes;
     {
         std::lock_guard<std::mutex> lock(completedMeshesMutex);
         while (!completedMeshes.empty() && readyMeshes.size() < maximumPerFrame) {
@@ -375,8 +487,14 @@ size_t World::drainCompletedMeshBuilds(size_t maximumPerFrame)
             completedMeshes.pop_front();
         }
     }
-    for (const auto& mesh : readyMeshes) mesh.first->commitMeshBuild(mesh.second);
-    return readyMeshes.size();
+    size_t committed = 0;
+    for (const auto& mesh : readyMeshes) {
+        if (const std::shared_ptr<Chunk> chunk = mesh.first.lock()) {
+            chunk->commitMeshBuild(mesh.second);
+            ++committed;
+        }
+    }
+    return committed;
 }
 
 void World::rethrowWorkerError()
@@ -400,7 +518,13 @@ void World::save(const std::filesystem::path& directory, const WorldSaveMetadata
         snapshot.reserve(chunks.size());
         for (const auto& entry : chunks) snapshot.push_back(entry);
     }
-    for (const auto& entry : snapshot) entry.second->saveToFile(directory / "chunks");
+    for (const auto& entry : snapshot) {
+        const ChunkPipelineState state = entry.second->getPipelineState();
+        if (state != ChunkPipelineState::Unloaded &&
+            state != ChunkPipelineState::LoadingOrGenerating) {
+            entry.second->saveToFile(directory / "chunks");
+        }
+    }
 
     const std::filesystem::path dataPath = directory / "world.dat";
     std::ofstream data(dataPath, std::ios::binary | std::ios::trunc);

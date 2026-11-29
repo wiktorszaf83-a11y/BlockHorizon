@@ -29,10 +29,13 @@ struct WorldRenderStats {
     size_t lod0Sections = 0;
     size_t lod1Sections = 0;
     size_t lod2Sections = 0;
+    size_t readyChunks = 0;
+    size_t totalRamChunks = 0;
 };
 
 struct CachedChunkMesh {
     ChunkPos position;
+    std::shared_ptr<Chunk> chunk;
     std::shared_ptr<const std::vector<Vertex>> mesh;
     int lod = 0;
     ChunkDrawRange drawRange{};

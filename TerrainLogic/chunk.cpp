@@ -11,6 +11,85 @@
 #include "world.hpp"
 #include "terrainConstants.hpp"
 
+namespace {
+bool isAirBlock(uint8_t id)
+{
+    return id == 0 || id == 5;
+}
+
+std::filesystem::path lodMapPath(
+    const std::filesystem::path& saveFolder,
+    int64_t chunkX,
+    int64_t chunkY,
+    int64_t chunkZ,
+    int lod)
+{
+    return saveFolder / ("c_" + std::to_string(chunkX) + "_" +
+        std::to_string(chunkY) + "_" + std::to_string(chunkZ) +
+        "_lod" + std::to_string(lod) + ".bin");
+}
+
+std::vector<uint8_t> makeLodMap(const std::array<uint8_t, 4096>& blocks, int scale)
+{
+    const int side = 16 / scale;
+    std::vector<uint8_t> result(static_cast<size_t>(side * side * side), 0);
+    const auto index = [side](int x, int y, int z) {
+        return static_cast<size_t>(x + z * side + y * side * side);
+    };
+    const auto isTransparent = [](uint8_t id) {
+        return id == 0 || id == 5 || id == 6 || id == 10 || id == 11 ||
+            id == 13 || id == 19 || id == 21 || id == 23 || id == 25 || id == 26;
+    };
+
+    for (int x = 0; x < side; ++x) {
+        for (int y = 0; y < side; ++y) {
+            for (int z = 0; z < side; ++z) {
+                uint8_t transparentBlock = 0;
+                for (int dx = 0; dx < scale; ++dx) {
+                    for (int dy = 0; dy < scale; ++dy) {
+                        for (int dz = 0; dz < scale; ++dz) {
+                            const uint8_t id = blocks[
+                                static_cast<size_t>((x * scale + dx) +
+                                    (z * scale + dz) * 16 + (y * scale + dy) * 256)];
+                            if (isAirBlock(id)) continue;
+                            if (!isTransparent(id)) {
+                                result[index(x, y, z)] = id;
+                                dx = dy = dz = scale;
+                            } else if (transparentBlock == 0) {
+                                transparentBlock = id;
+                            }
+                        }
+                    }
+                }
+                if (result[index(x, y, z)] == 0) {
+                    result[index(x, y, z)] = transparentBlock;
+                }
+            }
+        }
+    }
+
+    for (int x = 0; x < side; ++x) {
+        for (int z = 0; z < side; ++z) {
+            int surfaceY = -1;
+            uint8_t surfaceBlock = 0;
+            for (int y = side - 1; y >= 0; --y) {
+                const uint8_t id = result[index(x, y, z)];
+                if (isAirBlock(id) || id == 6 || id == 13 || id == 19 ||
+                    id == 21 || id == 23 || id == 25 || id == 26) continue;
+                surfaceY = y;
+                surfaceBlock = id;
+                break;
+            }
+            for (int y = 0; y < surfaceY; ++y) {
+                uint8_t& block = result[index(x, y, z)];
+                if (isAirBlock(block)) block = surfaceBlock;
+            }
+        }
+    }
+    return result;
+}
+}
+
 Chunk::Chunk(int64_t x, int64_t y, int64_t z) : chunkX(x), chunkY(y), chunkZ(z) {
     isAllAir = true;
     nonAirBlockCount = 0;
@@ -133,6 +212,7 @@ std::shared_ptr<std::atomic_bool> Chunk::tryBeginMeshBuild(int lod) {
     auto token = std::make_shared<std::atomic_bool>(false);
     meshBuildsInProgress[index] = true;
     meshBuildTokens[index] = token;
+    pipelineState.store(ChunkPipelineState::OptimizingMesh, std::memory_order_release);
     return token;
 }
 
@@ -144,6 +224,9 @@ void Chunk::cancelMeshBuild(int lod, const std::shared_ptr<std::atomic_bool>& to
     if (token == nullptr || meshBuildTokens[index] == token) {
         meshBuildsInProgress[index] = false;
         meshBuildTokens[index].reset();
+        if (pipelineState.load(std::memory_order_acquire) == ChunkPipelineState::OptimizingMesh) {
+            pipelineState.store(ChunkPipelineState::VoxelDataReady, std::memory_order_release);
+        }
     }
 }
 
@@ -175,7 +258,7 @@ std::shared_ptr<const std::vector<Vertex>> Chunk::getMesh(int lod) const {
     if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
     std::lock_guard<std::mutex> lock(meshMutex);
     const size_t index = static_cast<size_t>(lod);
-    return meshes[index];
+    return meshRevisions[index] == revision ? meshes[index] : nullptr;
 }
 
 void Chunk::commitMeshBuild(int lod) {
@@ -186,8 +269,32 @@ void Chunk::commitMeshBuild(int lod) {
     if (pendingMeshRevisions[index] == revision) {
         meshes[index] = std::move(pendingMeshes[index]);
         meshRevisions[index] = pendingMeshRevisions[index];
+        pipelineState.store(ChunkPipelineState::OptimizingMesh, std::memory_order_release);
     } else {
         pendingMeshes[index].reset();
+    }
+}
+
+ChunkPipelineState Chunk::getPipelineState() const
+{
+    return pipelineState.load(std::memory_order_acquire);
+}
+
+void Chunk::setPipelineState(ChunkPipelineState state)
+{
+    pipelineState.store(state, std::memory_order_release);
+}
+
+void Chunk::markReadyToRender(
+    int lod,
+    const std::shared_ptr<const std::vector<Vertex>>& mesh)
+{
+    if (lod < 0 || lod >= 3 || mesh == nullptr) return;
+    std::lock_guard<std::mutex> lock(meshMutex);
+    const size_t index = static_cast<size_t>(lod);
+    if (meshes[index] == mesh && meshRevisions[index] == revision &&
+        pipelineState.load(std::memory_order_acquire) == ChunkPipelineState::OptimizingMesh) {
+        pipelineState.store(ChunkPipelineState::ReadyToRender, std::memory_order_release);
     }
 }
 
@@ -229,59 +336,41 @@ bool Chunk::buildMesh(
                     id == 13 || id == 19 || id == 21 || id == 23 || id == 25 || id == 26;
             };
 
-            for (int x = 0; x < side; ++x) {
-                if (cancellationToken->load()) {
-                    cancelMeshBuild(lod, cancellationToken);
-                    return false;
+            if (lod == 0) {
+                for (int x = 0; x < side; ++x) {
+                    if (cancellationToken->load()) {
+                        cancelMeshBuild(lod, cancellationToken);
+                        return false;
+                    }
+                    for (int y = 0; y < side; ++y) {
+                        for (int z = 0; z < side; ++z) {
+                            coarseBlocks[coarseIndex(x, y, z)] = localBlock(x, y, z);
+                            if (coarseBlocks[coarseIndex(x, y, z)] == 10 &&
+                                chunkY * 16 + y == SEA_LEVEL) {
+                                coarseSeaWater[coarseIndex(x, y, z)] = true;
+                            }
+                        }
+                    }
+            }
+            } else {
+                buildLodMaps();
+                {
+                    std::lock_guard<std::mutex> lock(lodMapMutex);
+                    coarseBlocks = lodMaps[static_cast<size_t>(lod - 1)];
                 }
-                for (int y = 0; y < side; ++y) {
-                    for (int z = 0; z < side; ++z) {
-                        uint8_t transparentBlock = 0;
-                        for (int dx = 0; dx < scale; ++dx) {
-                            for (int dy = 0; dy < scale; ++dy) {
-                                for (int dz = 0; dz < scale; ++dz) {
-                                    const uint8_t id = localBlock(
-                                        x * scale + dx,
-                                        y * scale + dy,
-                                        z * scale + dz);
-                                    if (id == 10 && chunkY * 16 + y * scale + dy == SEA_LEVEL) {
-                                        coarseSeaWater[coarseIndex(x, y, z)] = true;
-                                    }
-                                    if (id == 0) continue;
-                                    if (!isTransparent(id)) {
-                                        coarseBlocks[coarseIndex(x, y, z)] = id;
-                                        dx = dy = dz = scale;
-                                    } else if (transparentBlock == 0) {
-                                        transparentBlock = id;
+                for (int x = 0; x < side; ++x) {
+                    for (int y = 0; y < side; ++y) {
+                        for (int z = 0; z < side; ++z) {
+                            for (int dx = 0; dx < scale; ++dx) {
+                                for (int dy = 0; dy < scale; ++dy) {
+                                    for (int dz = 0; dz < scale; ++dz) {
+                                        if (localBlock(x * scale + dx, y * scale + dy, z * scale + dz) == 10 &&
+                                            chunkY * 16 + y * scale + dy == SEA_LEVEL) {
+                                            coarseSeaWater[coarseIndex(x, y, z)] = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if (coarseBlocks[coarseIndex(x, y, z)] == 0) {
-                            coarseBlocks[coarseIndex(x, y, z)] = transparentBlock;
-                        }
-                    }
-                }
-            }
-
-            if (lod >= 1) {
-                for (int x = 0; x < side; ++x) {
-                    for (int z = 0; z < side; ++z) {
-                        int surfaceY = -1;
-                        uint8_t surfaceBlock = 0;
-                        for (int y = side - 1; y >= 0; --y) {
-                            const uint8_t id = coarseBlocks[coarseIndex(x, y, z)];
-                            if (id == 0 || id == 5 || id == 6 || id == 13 ||
-                                id == 19 || id == 21 || id == 23 || id == 25 || id == 26) {
-                                continue;
-                            }
-                            surfaceY = y;
-                            surfaceBlock = id;
-                            break;
-                        }
-                        for (int y = 0; y < surfaceY; ++y) {
-                            uint8_t& block = coarseBlocks[coarseIndex(x, y, z)];
-                            if (block == 0) block = surfaceBlock;
                         }
                     }
                 }
@@ -294,11 +383,12 @@ bool Chunk::buildMesh(
             auto neighborXP = world->getChunkShared(chunkX + 1, chunkY, chunkZ);
             auto neighborXM = world->getChunkShared(chunkX - 1, chunkY, chunkZ);
 
-            const auto faceVisible = [&isTransparent](uint8_t block, uint8_t neighbor) {
+            const auto faceVisible = [lod, &isTransparent](uint8_t block, uint8_t neighbor) {
+                if (lod == 0) return isAirBlock(neighbor);
                 return isTransparent(neighbor) &&
                     (neighbor == 0 || neighbor == 5 || block != neighbor);
             };
-            const auto boundaryVisible = [&faceVisible, scale](
+            const auto boundaryVisible = [&faceVisible, scale, lod](
                 uint8_t block, const std::shared_ptr<Chunk>& neighbor, int axis, int x, int y, int z, bool positive) {
                 if (neighbor == nullptr) return true;
                 bool visible = false;
@@ -323,10 +413,12 @@ bool Chunk::buildMesh(
                                 static_cast<uint8_t>(z * scale + second));
                         }
                         adjacentWater = adjacentWater || neighborBlock == 10;
-                        visible = visible || faceVisible(block, neighborBlock);
+                        visible = visible || (lod == 0
+                            ? isAirBlock(neighborBlock)
+                            : faceVisible(block, neighborBlock));
                     }
                 }
-                return block == 10 && adjacentWater ? false : visible;
+                return lod == 0 ? visible : (block == 10 && adjacentWater ? false : visible);
             };
             const auto getNeighborBlock = [&](
                 uint8_t block, int x, int y, int z, int axis, bool positive) -> uint8_t {
@@ -369,7 +461,7 @@ bool Chunk::buildMesh(
                                 const int y = axis == 1 ? cellAxis : (axis == 2 ? v : u);
                                 const int z = axis == 2 ? cellAxis : v;
                                 const uint8_t blockId = coarseBlocks[coarseIndex(x, y, z)];
-                                if (blockId == 0) continue;
+                                if (isAirBlock(blockId)) continue;
                                 const uint8_t adjacent = getNeighborBlock(blockId, x, y, z, axis, positive);
                                 if (!faceVisible(blockId, adjacent)) continue;
                                 const bool seaSurfaceWater = blockId == 10 &&
@@ -483,11 +575,16 @@ void Chunk::saveToFile(const std::filesystem::path& saveFolder) const {
     std::ofstream out(filename, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("Unable to create chunk save: " + filename.string());
 
-    std::shared_lock<std::shared_mutex> lock(blocksMutex);
-    std::array<uint8_t, 4096> airBlocks{};
-    const uint8_t* data = !isAllAir && blocksArray != nullptr ? blocksArray : airBlocks.data();
-    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(airBlocks.size()));
-    if (!out) throw std::runtime_error("Unable to write chunk save: " + filename.string());
+    {
+        std::shared_lock<std::shared_mutex> lock(blocksMutex);
+        std::array<uint8_t, 4096> airBlocks{};
+        const uint8_t* data = !isAllAir && blocksArray != nullptr ? blocksArray : airBlocks.data();
+        out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(airBlocks.size()));
+        if (!out) throw std::runtime_error("Unable to write chunk save: " + filename.string());
+    }
+    out.close();
+    if (!out) throw std::runtime_error("Unable to finish chunk save: " + filename.string());
+    saveLodMaps(saveFolder.parent_path() / "lod");
 }
 
 bool Chunk::loadFromFile(const std::filesystem::path& saveFolder) {
@@ -535,6 +632,90 @@ bool Chunk::loadFromFile(const std::filesystem::path& saveFolder) {
             }
         }
     }
-    setDirty(true);
+    {
+        std::lock_guard<std::mutex> meshLock(meshMutex);
+        ++revision;
+        const ChunkPipelineState state = pipelineState.load(std::memory_order_acquire);
+        if (state != ChunkPipelineState::Unloaded &&
+            state != ChunkPipelineState::LoadingOrGenerating) {
+            pipelineState.store(ChunkPipelineState::VoxelDataReady, std::memory_order_release);
+        }
+        std::lock_guard<std::mutex> lodLock(lodMapMutex);
+        lodMaps[0].clear();
+        lodMaps[1].clear();
+    }
     return true;
+}
+
+void Chunk::buildLodMaps() const
+{
+    {
+        std::lock_guard<std::mutex> lock(lodMapMutex);
+        if (lodMaps[0].size() == 512 && lodMaps[1].size() == 64) return;
+    }
+
+    std::array<uint8_t, 4096> sourceBlocks{};
+    {
+        std::shared_lock<std::shared_mutex> lock(blocksMutex);
+        if (!isAllAir && blocksArray != nullptr) {
+            std::copy(blocksArray, blocksArray + sourceBlocks.size(), sourceBlocks.begin());
+        }
+    }
+    std::array<std::vector<uint8_t>, 2> generated{
+        makeLodMap(sourceBlocks, 2),
+        makeLodMap(sourceBlocks, 4)
+    };
+    std::lock_guard<std::mutex> lock(lodMapMutex);
+    if (lodMaps[0].size() != 512 || lodMaps[1].size() != 64) {
+        lodMaps = std::move(generated);
+    }
+}
+
+bool Chunk::loadLodMaps(const std::filesystem::path& saveFolder)
+{
+    const std::array<size_t, 2> sizes{ 512, 64 };
+    std::array<std::vector<uint8_t>, 2> loaded;
+    for (int lod = 1; lod <= 2; ++lod) {
+        const std::filesystem::path filename = lodMapPath(
+            saveFolder, chunkX, chunkY, chunkZ, lod);
+        std::ifstream input(filename, std::ios::binary);
+        if (!input) return false;
+        std::vector<uint8_t>& map = loaded[static_cast<size_t>(lod - 1)];
+        map.resize(sizes[static_cast<size_t>(lod - 1)]);
+        input.read(reinterpret_cast<char*>(map.data()), static_cast<std::streamsize>(map.size()));
+        if (!input || input.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("LOD map save has an invalid size: " + filename.string());
+        }
+    }
+    std::lock_guard<std::mutex> lock(lodMapMutex);
+    lodMaps = std::move(loaded);
+    return true;
+}
+
+void Chunk::saveLodMaps(const std::filesystem::path& saveFolder) const
+{
+    buildLodMaps();
+    std::filesystem::create_directories(saveFolder);
+    std::array<std::vector<uint8_t>, 2> maps;
+    {
+        std::lock_guard<std::mutex> lock(lodMapMutex);
+        maps = lodMaps;
+    }
+    for (int lod = 1; lod <= 2; ++lod) {
+        const std::filesystem::path filename = lodMapPath(
+            saveFolder, chunkX, chunkY, chunkZ, lod);
+        std::ofstream output(filename, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error("Unable to create LOD map save: " + filename.string());
+        const std::vector<uint8_t>& map = maps[static_cast<size_t>(lod - 1)];
+        output.write(reinterpret_cast<const char*>(map.data()), static_cast<std::streamsize>(map.size()));
+        if (!output) throw std::runtime_error("Unable to write LOD map save: " + filename.string());
+        output.close();
+        if (!output) throw std::runtime_error("Unable to finish LOD map save: " + filename.string());
+    }
+}
+
+bool Chunk::hasLodMaps() const
+{
+    std::lock_guard<std::mutex> lock(lodMapMutex);
+    return lodMaps[0].size() == 512 && lodMaps[1].size() == 64;
 }

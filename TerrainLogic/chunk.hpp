@@ -25,6 +25,14 @@ struct ChunkBounds {
     bool empty = true;
 };
 
+enum class ChunkPipelineState : uint8_t {
+    Unloaded,
+    LoadingOrGenerating,
+    VoxelDataReady,
+    OptimizingMesh,
+    ReadyToRender
+};
+
 class World;
 
 class Chunk {
@@ -35,6 +43,9 @@ class Chunk {
         bool isAllAir;
         ChunkBounds occupiedBounds;
         mutable std::shared_mutex blocksMutex;
+        mutable std::array<std::vector<uint8_t>, 2> lodMaps;
+        mutable std::mutex lodMapMutex;
+        std::atomic<ChunkPipelineState> pipelineState{ ChunkPipelineState::Unloaded };
 
         std::array<std::shared_ptr<const std::vector<Vertex>>, 3> meshes{};
         std::array<std::shared_ptr<const std::vector<Vertex>>, 3> pendingMeshes{};
@@ -51,9 +62,19 @@ class Chunk {
             ~Chunk();
         void saveToFile(const std::filesystem::path& saveFolder) const;
         bool loadFromFile(const std::filesystem::path& saveFolder);
+        void buildLodMaps() const;
+        bool loadLodMaps(const std::filesystem::path& saveFolder);
+        void saveLodMaps(const std::filesystem::path& saveFolder) const;
+        bool hasLodMaps() const;
+        ChunkPipelineState getPipelineState() const;
+        void setPipelineState(ChunkPipelineState state);
+        void markReadyToRender(int lod, const std::shared_ptr<const std::vector<Vertex>>& mesh);
         
         bool getIsAllAir() const;
         ChunkBounds getOccupiedBounds() const;
+        int64_t getChunkX() const { return chunkX; }
+        int64_t getChunkY() const { return chunkY; }
+        int64_t getChunkZ() const { return chunkZ; }
 
         uint8_t getBlock(uint16_t blockCoordinates) const;
         void setBlock(uint8_t localx, uint8_t localy, uint8_t localz, uint8_t newBlockId);
@@ -76,6 +97,16 @@ class Chunk {
             if (value) {
                 std::lock_guard<std::mutex> lock(meshMutex);
                 ++revision;
+                const ChunkPipelineState state = pipelineState.load(std::memory_order_acquire);
+                if (state != ChunkPipelineState::Unloaded &&
+                    state != ChunkPipelineState::LoadingOrGenerating) {
+                    pipelineState.store(ChunkPipelineState::VoxelDataReady, std::memory_order_release);
+                }
+                {
+                    std::lock_guard<std::mutex> lodLock(lodMapMutex);
+                    lodMaps[0].clear();
+                    lodMaps[1].clear();
+                }
             }
         }
 };

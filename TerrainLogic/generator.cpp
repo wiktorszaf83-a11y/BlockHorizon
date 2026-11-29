@@ -588,7 +588,7 @@ void TerrainGenerator::generateFlatWorld(
 {
     if (world == nullptr || renderDistance < 0) return;
     std::filesystem::create_directories(chunkSaveDirectory);
-    world->unloadChunksOutsideRadius(playerChunkX, playerChunkZ, renderDistance, chunkSaveDirectory);
+    world->unloadChunksOutsideRadius(playerChunkX, playerChunkZ, renderDistance + 2, chunkSaveDirectory);
 
     struct PendingColumn {
         int64_t x;

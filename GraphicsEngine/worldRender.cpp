@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "chunk.hpp"
 #include "world.hpp"
@@ -62,6 +63,7 @@ void collectWorldMeshes(
             cache.vertices.clear();
             cache.indices.clear();
             cache.lodSelections.clear();
+            cache.loadedChunks.clear();
             cache.world = nullptr;
             ++cache.geometryGeneration;
         }
@@ -78,10 +80,23 @@ void collectWorldMeshes(
         ++cache.geometryGeneration;
     }
 
+    const int64_t retainedRadius = static_cast<int64_t>(std::max(0, renderDistance)) + 2;
+    for (auto selection = cache.lodSelections.begin(); selection != cache.lodSelections.end();) {
+        const int64_t dx = selection->first.x - playerChunkX;
+        const int64_t dz = selection->first.z - playerChunkZ;
+        if (std::llabs(dx) > retainedRadius || std::llabs(dz) > retainedRadius) {
+            selection = cache.lodSelections.erase(selection);
+        } else {
+            ++selection;
+        }
+    }
+
     Frustum cameraFrustum;
     cameraFrustum.calculateFrustum(viewProjection);
 
     world->getLoadedChunks(playerChunkX, playerChunkZ, renderDistance, cache.loadedChunks);
+    stats.readyChunks = world->getReadyChunkCount();
+    stats.totalRamChunks = world->getLoadedColumnCount();
     cache.sections.reserve(cache.loadedChunks.size());
     cache.scratchSections.reserve(cache.loadedChunks.size());
     cache.visibleSections.reserve(cache.loadedChunks.size());
@@ -126,8 +141,9 @@ void collectWorldMeshes(
         std::shared_ptr<const std::vector<Vertex>> mesh = chunk->getMesh(targetLod);
         int meshLod = targetLod;
         if (mesh == nullptr) {
-            constexpr int fallbackLods[3][2] = { { 1, 2 }, { 0, 2 }, { 1, 0 } };
+            constexpr int fallbackLods[3][2] = { { -1, -1 }, { 2, -1 }, { 1, -1 } };
             for (int fallback : fallbackLods[targetLod]) {
+                if (fallback < 0) continue;
                 mesh = chunk->getMesh(fallback);
                 if (mesh != nullptr) {
                     meshLod = fallback;
@@ -148,6 +164,7 @@ void collectWorldMeshes(
             viewProjection.at(3, 3);
         cache.scratchSections.push_back({
             chunkPosition,
+            chunk,
             std::move(mesh),
             meshLod,
             {},
@@ -223,11 +240,25 @@ void collectWorldMeshes(
         cache.scratchSections.clear();
     }
 
+    struct ColumnPosition {
+        int64_t x;
+        int64_t z;
+        bool operator==(const ColumnPosition&) const = default;
+    };
+    struct ColumnPositionHash {
+        size_t operator()(const ColumnPosition& position) const {
+            return std::hash<int64_t>{}(position.x) ^
+                (std::hash<int64_t>{}(position.z) << 1);
+        }
+    };
+    std::unordered_set<ColumnPosition, ColumnPositionHash> drawnColumns;
     for (const CachedChunkMesh& section : cache.sections) {
+        if (section.chunk->getPipelineState() != ChunkPipelineState::ReadyToRender) continue;
         if (!section.inFrustum) continue;
         ++stats.frustumSections;
         if (section.occluded) continue;
         cache.visibleSections.emplace_back(section.drawRange, section.viewDepth);
+        drawnColumns.insert({ section.position.x, section.position.z });
         stats.renderedVertices += section.mesh->size();
         if (section.lod == 0) ++stats.lod0Sections;
         else if (section.lod == 1) ++stats.lod1Sections;
@@ -238,6 +269,6 @@ void collectWorldMeshes(
         return left.second < right.second;
     });
     for (const auto& visible : cache.visibleSections) cache.visibleRanges.push_back(visible.first);
-    stats.drawnSections = cache.visibleRanges.size();
+    stats.drawnSections = drawnColumns.size();
     stats.drawCalls = cache.visibleRanges.size();
 }
