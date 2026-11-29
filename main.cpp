@@ -57,7 +57,7 @@ int main() {
 
         Player player(0.0f, 68.0f, 0.0f);
         constexpr int renderDistance = 8;
-        constexpr int worldSeed = 8236;
+        constexpr int64_t worldSeed = 8236;
         World world;
         VulkanRenderer renderer;
         const sf::Vector2u initialSize = window.getSize();

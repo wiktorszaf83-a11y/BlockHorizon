@@ -27,6 +27,15 @@ right mouse button to look, Space/Shift to move vertically, and Escape to
 exit. The cursor stays visible and unconfined; the normal title bar includes
 the window controls, including minimize.
 
+## World generation
+
+The seeded generator streams chunks radially around the player, generating up to
+three chunks per update and scheduling at most three mesh builds per rendered
+frame. Domain-warped Perlin FBM drives varied terrain, biomes, ores, caves, and
+rivers; trees and villages are placed deterministically across chunk borders.
+Chunks outside the active circular radius are unloaded, and generated chunks
+are saved under `saves/world1`.
+
 The renderer creates a Vulkan instance, Win32 surface, device, swapchain,
 depth attachments, graphics pipeline, and per-frame command/synchronization
 resources. Swapchain resources are recreated when the window size changes.

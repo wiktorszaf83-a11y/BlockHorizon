@@ -18,7 +18,7 @@ class World;
 class Chunk {
     private:
         uint8_t* blocksArray = nullptr;
-        uint8_t nonAirBlockCount;
+        uint16_t nonAirBlockCount;
         int64_t chunkX, chunkY, chunkZ;
         bool isAllAir;
         mutable std::shared_mutex blocksMutex;
@@ -31,7 +31,7 @@ class Chunk {
 
     public:
         Chunk(int64_t x, int64_t y, int64_t z);
-        Chunk(int64_t x, int64_t y, int64_t z, uint8_t noAirBlocksCount, uint8_t blocksIn[4096]);
+        Chunk(int64_t x, int64_t y, int64_t z, uint16_t noAirBlocksCount, uint8_t blocksIn[4096]);
             ~Chunk();
         void saveToFile(const std::string& saveFolder);
         bool loadFromFile(const std::string& saveFolder);

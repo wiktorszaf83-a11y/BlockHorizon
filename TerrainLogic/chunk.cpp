@@ -16,7 +16,7 @@ Chunk::Chunk(int64_t x, int64_t y, int64_t z) : chunkX(x), chunkY(y), chunkZ(z) 
     blocksArray = nullptr;
 }
 
-Chunk::Chunk(int64_t x, int64_t y, int64_t z, uint8_t noAirBlocksCount, uint8_t blocksIn[4096])
+Chunk::Chunk(int64_t x, int64_t y, int64_t z, uint16_t noAirBlocksCount, uint8_t blocksIn[4096])
     : chunkX(x), chunkY(y), chunkZ(z), nonAirBlockCount(noAirBlocksCount) {
     isAllAir = false;
     blocksArray = new uint8_t[4096];
@@ -137,7 +137,8 @@ void Chunk::buildMesh(World* world, int lod) {
                 return sourceBlocks[static_cast<size_t>(x + z * 16 + y * 256)];
             };
             const auto isTransparent = [](uint8_t id) {
-                return id == 0 || id == 5 || id == 6 || id == 10 || id == 11 || id == 13;
+                return id == 0 || id == 5 || id == 6 || id == 10 || id == 11 ||
+                    id == 13 || id == 19 || id == 21 || id == 23 || id == 25 || id == 26;
             };
 
             for (int x = 0; x < side; ++x) {
@@ -168,18 +169,19 @@ void Chunk::buildMesh(World* world, int lod) {
                 }
             }
 
-            Chunk* neighborYP = world->getChunkSafe(chunkX, chunkY + 1, chunkZ);
-            Chunk* neighborYM = world->getChunkSafe(chunkX, chunkY - 1, chunkZ);
-            Chunk* neighborZP = world->getChunkSafe(chunkX, chunkY, chunkZ + 1);
-            Chunk* neighborZM = world->getChunkSafe(chunkX, chunkY, chunkZ - 1);
-            Chunk* neighborXP = world->getChunkSafe(chunkX + 1, chunkY, chunkZ);
-            Chunk* neighborXM = world->getChunkSafe(chunkX - 1, chunkY, chunkZ);
+            auto neighborYP = world->getChunkShared(chunkX, chunkY + 1, chunkZ);
+            auto neighborYM = world->getChunkShared(chunkX, chunkY - 1, chunkZ);
+            auto neighborZP = world->getChunkShared(chunkX, chunkY, chunkZ + 1);
+            auto neighborZM = world->getChunkShared(chunkX, chunkY, chunkZ - 1);
+            auto neighborXP = world->getChunkShared(chunkX + 1, chunkY, chunkZ);
+            auto neighborXM = world->getChunkShared(chunkX - 1, chunkY, chunkZ);
 
             const auto faceVisible = [&isTransparent](uint8_t block, uint8_t neighbor) {
-                return isTransparent(neighbor) && !(block == 10 && neighbor == 10);
+                return isTransparent(neighbor) &&
+                    (neighbor == 0 || neighbor == 5 || block != neighbor);
             };
             const auto boundaryVisible = [&faceVisible, scale](
-                uint8_t block, const Chunk* neighbor, int axis, int x, int y, int z, bool positive) {
+                uint8_t block, const std::shared_ptr<Chunk>& neighbor, int axis, int x, int y, int z, bool positive) {
                 if (neighbor == nullptr) return true;
                 for (int first = 0; first < scale; ++first) {
                     for (int second = 0; second < scale; ++second) {

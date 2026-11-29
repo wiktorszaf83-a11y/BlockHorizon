@@ -28,6 +28,17 @@ BlockColor getBlockColor(uint8_t blockId) {
     case 13: return { 34, 139, 34 };
     case 14: return { 101, 67, 33 };
     case 15: return { 133, 94, 66 };
+    case 16: return { 48, 45, 40 };
+    case 17: return { 194, 125, 68 };
+    case 18: return { 93, 65, 38 };
+    case 19: return { 38, 125, 48 };
+    case 20: return { 222, 220, 202 };
+    case 21: return { 76, 142, 65 };
+    case 22: return { 77, 67, 53 };
+    case 23: return { 37, 91, 62 };
+    case 24: return { 174, 126, 76 };
+    case 25: return { 220, 77, 105 };
+    case 26: return { 91, 160, 57 };
     default: return { 255, 0, 255 };
     }
 }
@@ -52,22 +63,28 @@ void collectWorldMeshes(
     Frustum cameraFrustum;
     cameraFrustum.calculateFrustum(viewProjection);
 
-    std::vector<int64_t> chunkXs;
-    std::vector<int64_t> chunkZs;
-    for (int64_t offset = -renderDistance; offset <= renderDistance; ++offset) {
-        chunkXs.push_back(playerChunkX + offset);
-        chunkZs.push_back(playerChunkZ + offset);
-    }
-    const auto horizontalDistance = [playerChunkX, playerChunkZ](int64_t left, int64_t right) {
-        return std::abs(left - playerChunkX) + std::abs(right - playerChunkZ);
+    struct HorizontalChunk {
+        int64_t x;
+        int64_t z;
+        int64_t distanceSquared;
     };
-    std::sort(chunkXs.begin(), chunkXs.end(), [&horizontalDistance, playerChunkZ](int64_t left, int64_t right) {
-        return horizontalDistance(left, playerChunkZ) < horizontalDistance(right, playerChunkZ);
+    std::vector<HorizontalChunk> horizontalChunks;
+    for (int64_t x = playerChunkX - renderDistance; x <= playerChunkX + renderDistance; ++x) {
+        for (int64_t z = playerChunkZ - renderDistance; z <= playerChunkZ + renderDistance; ++z) {
+            const int64_t dx = x - playerChunkX;
+            const int64_t dz = z - playerChunkZ;
+            const int64_t distanceSquared = dx * dx + dz * dz;
+            if (distanceSquared <= static_cast<int64_t>(renderDistance) * renderDistance) {
+                horizontalChunks.push_back({ x, z, distanceSquared });
+            }
+        }
+    }
+    std::sort(horizontalChunks.begin(), horizontalChunks.end(), [](const HorizontalChunk& left, const HorizontalChunk& right) {
+        if (left.distanceSquared != right.distanceSquared) return left.distanceSquared < right.distanceSquared;
+        if (left.x != right.x) return left.x < right.x;
+        return left.z < right.z;
     });
-    std::sort(chunkZs.begin(), chunkZs.end(), [&horizontalDistance, playerChunkX](int64_t left, int64_t right) {
-        return horizontalDistance(playerChunkX, left) < horizontalDistance(playerChunkX, right);
-    });
-    std::vector<int> chunkYs{ -1, 0, 1, 2, 3, 4, 5 };
+    std::vector<int> chunkYs{ -1, 0, 1, 2, 3, 4, 5, 6 };
     std::sort(chunkYs.begin(), chunkYs.end(), [cameraY](int left, int right) {
         return std::abs(static_cast<float>(left * 16 + 8) - cameraY) <
             std::abs(static_cast<float>(right * 16 + 8) - cameraY);
@@ -81,10 +98,13 @@ void collectWorldMeshes(
         float viewDepth;
     };
     std::vector<VisibleChunk> visibleChunks;
+    constexpr size_t maxMeshRequestsPerFrame = 3;
+    size_t meshRequestsThisFrame = 0;
 
-    for (int64_t chunkX : chunkXs) {
-        for (int64_t chunkZ : chunkZs) {
-            for (int chunkY : chunkYs) {
+    for (const HorizontalChunk& horizontal : horizontalChunks) {
+        const int64_t chunkX = horizontal.x;
+        const int64_t chunkZ = horizontal.z;
+        for (int chunkY : chunkYs) {
                 const float offsetX = static_cast<float>(chunkX * 16);
                 const float offsetY = static_cast<float>(chunkY * 16);
                 const float offsetZ = static_cast<float>(chunkZ * 16);
@@ -94,14 +114,16 @@ void collectWorldMeshes(
                     continue;
                 }
 
-                Chunk* chunk = world->getChunkSafe(chunkX, chunkY, chunkZ);
+                std::shared_ptr<Chunk> chunk = world->getChunkShared(chunkX, chunkY, chunkZ);
                 if (chunk == nullptr || chunk->getIsAllAir()) continue;
 
                 const int64_t ringDistance = std::max(
                     std::llabs(chunkX - playerChunkX),
                     std::llabs(chunkZ - playerChunkZ));
                 const int targetLod = ringDistance <= 2 ? 0 : (ringDistance <= 5 ? 1 : 2);
-                world->requestMeshBuild(chunk, targetLod);
+                if (meshRequestsThisFrame < maxMeshRequestsPerFrame) {
+                    if (world->requestMeshBuild(chunk, targetLod)) ++meshRequestsThisFrame;
+                }
 
                 std::shared_ptr<const std::vector<Vertex>> mesh = chunk->getMesh(targetLod);
                 if (mesh == nullptr) {
@@ -128,7 +150,6 @@ void collectWorldMeshes(
                     chunkZ,
                     viewDepth
                 });
-            }
         }
     }
 

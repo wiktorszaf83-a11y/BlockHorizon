@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 #include <mutex>
@@ -26,11 +27,11 @@ struct ChunkPosHash {
 
 class World {
     private:
-        std::unordered_map<ChunkPos, Chunk*, ChunkPosHash> chunks;
+        std::unordered_map<ChunkPos, std::shared_ptr<Chunk>, ChunkPosHash> chunks;
         mutable std::mutex chunkMutex;
         std::mutex meshJobsMutex;
         std::condition_variable meshJobsReady;
-        std::deque<std::pair<Chunk*, int>> meshJobs;
+        std::deque<std::pair<std::shared_ptr<Chunk>, int>> meshJobs;
         std::exception_ptr meshWorkerError;
         bool stopMeshWorker = false;
         std::thread meshWorker;
@@ -41,16 +42,16 @@ class World {
         World();
         ~World();
 
-        Chunk* getChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ);
-        void setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, Chunk* newchunk);
+        std::shared_ptr<Chunk> getChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ);
+        std::shared_ptr<Chunk> getChunkShared(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
+        void setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared_ptr<Chunk> newChunk);
+        void unloadChunksOutsideRadius(int64_t centerX, int64_t centerZ, int radius);
         size_t getChunkCount() const;
-        void requestMeshBuild(Chunk* chunk, int lod);
+        bool requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod);
         void rethrowMeshWorkerError();
 
         uint8_t getBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ);
         void setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, uint8_t newBlockId);
         bool hasChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
-        Chunk* getChunkSafe(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
-
         void buildMesh(World* world);
 };

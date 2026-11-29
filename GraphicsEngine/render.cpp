@@ -46,6 +46,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && callbackData->pMessage != nullptr) {
         OutputDebugStringA(callbackData->pMessage);
         OutputDebugStringA("\n");
+        std::fprintf(stderr, "Vulkan validation: %s\n", callbackData->pMessage);
     }
     return VK_FALSE;
 }
@@ -81,7 +82,6 @@ struct SwapchainSupport {
 
 struct FrameData {
     VkSemaphore imageAvailable = VK_NULL_HANDLE;
-    VkSemaphore renderFinished = VK_NULL_HANDLE;
     VkFence inFlight = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     VkBuffer vertexBuffer = VK_NULL_HANDLE;
@@ -140,6 +140,7 @@ struct VulkanRenderer::Impl {
     VkFormat swapchainFormat = VK_FORMAT_UNDEFINED;
     VkExtent2D swapchainExtent{};
     std::vector<VkImage> swapchainImages;
+    std::vector<VkSemaphore> renderFinishedSemaphores;
     std::vector<VkImageView> swapchainImageViews;
     std::vector<VkImage> depthImages;
     std::vector<VkDeviceMemory> depthImageMemories;
@@ -800,6 +801,13 @@ struct VulkanRenderer::Impl {
 
     void createSwapchainResources(uint32_t width, uint32_t height) {
         createSwapchain(width, height);
+        renderFinishedSemaphores.resize(swapchainImages.size(), VK_NULL_HANDLE);
+        VkSemaphoreCreateInfo semaphoreInfo{};
+        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        for (VkSemaphore& semaphore : renderFinishedSemaphores) {
+            checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore),
+                "Creating swapchain-image render-finished semaphore");
+        }
         swapchainImageViews.resize(swapchainImages.size(), VK_NULL_HANDLE);
         for (size_t index = 0; index < swapchainImages.size(); ++index) {
             swapchainImageViews[index] = createImageView(
@@ -846,6 +854,10 @@ struct VulkanRenderer::Impl {
         depthImageViews.clear();
         depthImages.clear();
         depthImageMemories.clear();
+        for (VkSemaphore semaphore : renderFinishedSemaphores) {
+            if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device, semaphore, nullptr);
+        }
+        renderFinishedSemaphores.clear();
         for (VkImageView view : swapchainImageViews) {
             if (view != VK_NULL_HANDLE) vkDestroyImageView(device, view, nullptr);
         }
@@ -883,8 +895,6 @@ struct VulkanRenderer::Impl {
             semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frames[index].imageAvailable),
                 "Creating image-available semaphore");
-            checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frames[index].renderFinished),
-                "Creating render-finished semaphore");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -915,10 +925,6 @@ struct VulkanRenderer::Impl {
             if (frame.imageAvailable != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device, frame.imageAvailable, nullptr);
                 frame.imageAvailable = VK_NULL_HANDLE;
-            }
-            if (frame.renderFinished != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device, frame.renderFinished, nullptr);
-                frame.renderFinished = VK_NULL_HANDLE;
             }
             if (frame.inFlight != VK_NULL_HANDLE) {
                 vkDestroyFence(device, frame.inFlight, nullptr);
@@ -1192,13 +1198,13 @@ struct VulkanRenderer::Impl {
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &frame.commandBuffer;
         submitInfo.signalSemaphoreCount = 1;
-        submitInfo.pSignalSemaphores = &frame.renderFinished;
+        submitInfo.pSignalSemaphores = &renderFinishedSemaphores[imageIndex];
         checkVk(vkQueueSubmit(graphicsQueue, 1, &submitInfo, frame.inFlight), "Submitting Vulkan frame");
 
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = 1;
-        presentInfo.pWaitSemaphores = &frame.renderFinished;
+        presentInfo.pWaitSemaphores = &renderFinishedSemaphores[imageIndex];
         presentInfo.swapchainCount = 1;
         presentInfo.pSwapchains = &swapchain;
         presentInfo.pImageIndices = &imageIndex;
