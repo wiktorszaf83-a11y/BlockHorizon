@@ -32,7 +32,7 @@ float dot(const Vector3& left, const Vector3& right) {
 Camera::Camera(float startX, float startY, float startZ) {
     x = startX; y = startY; z = startZ;
     pitch = 0.0f; yaw = 0.0f;
-    speed = 120.0f;
+    speed = 12.0f;
 }
 
 void Camera::updateMouseLook(const sf::Vector2i& mousePos, const sf::Vector2i& center) {

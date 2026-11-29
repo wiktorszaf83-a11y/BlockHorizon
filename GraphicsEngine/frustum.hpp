@@ -22,4 +22,7 @@ public:
     void calculateFrustum(const Matrix4& viewProjection);
 
     bool isSphereInFrustum(float x, float y, float z, float radius) const;
+    bool isAabbInFrustum(
+        float minX, float minY, float minZ,
+        float maxX, float maxY, float maxZ) const;
 };

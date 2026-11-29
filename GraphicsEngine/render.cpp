@@ -8,15 +8,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "camera.hpp"
@@ -43,6 +48,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && callbackData->pMessage != nullptr) {
         OutputDebugStringA(callbackData->pMessage);
         OutputDebugStringA("\n");
+        std::fprintf(stderr, "Vulkan validation: %s\n", callbackData->pMessage);
     }
     return VK_FALSE;
 }
@@ -78,20 +84,134 @@ struct SwapchainSupport {
 
 struct FrameData {
     VkSemaphore imageAvailable = VK_NULL_HANDLE;
-    VkSemaphore renderFinished = VK_NULL_HANDLE;
     VkFence inFlight = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     VkBuffer vertexBuffer = VK_NULL_HANDLE;
     VkDeviceMemory vertexMemory = VK_NULL_HANDLE;
     void* mappedVertices = nullptr;
     VkDeviceSize vertexCapacity = 0;
+    VkBuffer indexBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory indexMemory = VK_NULL_HANDLE;
+    void* mappedIndices = nullptr;
+    VkDeviceSize indexCapacity = 0;
+    VkBuffer uiVertexBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory uiVertexMemory = VK_NULL_HANDLE;
+    void* mappedUiVertices = nullptr;
+    VkDeviceSize uiVertexCapacity = 0;
+    VkQueryPool occlusionQueries = VK_NULL_HANDLE;
+    uint32_t queryCapacity = 0;
+    std::vector<std::array<uint64_t, 2>> queryResults;
+    std::vector<ChunkPos> queriedChunks;
+    uint64_t meshGeneration = 0;
 };
+
+struct UiPushConstants {
+    float screenSize[2];
+};
+static_assert(sizeof(UiPushConstants) == 8);
 
 struct PushConstants {
     float viewProjection[16];
     float chunkOffset[4];
+    float cameraWater[4];
 };
-static_assert(sizeof(PushConstants) <= 128);
+static_assert(sizeof(PushConstants) == 96);
+
+std::array<uint8_t, 7> glyphPattern(unsigned char character) {
+    switch (character) {
+    case 'a': return { 0, 0, 14, 1, 15, 17, 15 };
+    case 'b': return { 16, 16, 30, 17, 17, 17, 30 };
+    case 'c': return { 0, 0, 14, 16, 16, 16, 14 };
+    case 'd': return { 1, 1, 15, 17, 17, 17, 15 };
+    case 'e': return { 0, 0, 14, 17, 31, 16, 14 };
+    case 'f': return { 6, 9, 8, 28, 8, 8, 8 };
+    case 'g': return { 0, 15, 17, 17, 15, 1, 14 };
+    case 'h': return { 16, 16, 30, 17, 17, 17, 17 };
+    case 'i': return { 4, 0, 12, 4, 4, 4, 14 };
+    case 'j': return { 2, 0, 6, 2, 2, 18, 12 };
+    case 'k': return { 16, 16, 18, 20, 24, 20, 18 };
+    case 'l': return { 12, 4, 4, 4, 4, 4, 14 };
+    case 'm': return { 0, 0, 26, 21, 21, 21, 21 };
+    case 'n': return { 0, 0, 30, 17, 17, 17, 17 };
+    case 'o': return { 0, 0, 14, 17, 17, 17, 14 };
+    case 'p': return { 0, 0, 30, 17, 17, 30, 16 };
+    case 'q': return { 0, 0, 15, 17, 17, 15, 1 };
+    case 'r': return { 0, 0, 22, 25, 16, 16, 16 };
+    case 's': return { 0, 0, 15, 16, 14, 1, 30 };
+    case 't': return { 8, 8, 28, 8, 8, 9, 6 };
+    case 'u': return { 0, 0, 17, 17, 17, 19, 13 };
+    case 'v': return { 0, 0, 17, 17, 17, 10, 4 };
+    case 'w': return { 0, 0, 17, 17, 21, 21, 10 };
+    case 'x': return { 0, 0, 17, 10, 4, 10, 17 };
+    case 'y': return { 0, 0, 17, 17, 17, 15, 1 };
+    case 'z': return { 0, 0, 31, 2, 4, 8, 31 };
+    case 'A': return { 14, 17, 17, 31, 17, 17, 17 };
+    case 'B': return { 30, 17, 17, 30, 17, 17, 30 };
+    case 'C': return { 14, 17, 16, 16, 16, 17, 14 };
+    case 'D': return { 30, 17, 17, 17, 17, 17, 30 };
+    case 'E': return { 31, 16, 16, 30, 16, 16, 31 };
+    case 'F': return { 31, 16, 16, 30, 16, 16, 16 };
+    case 'G': return { 14, 17, 16, 23, 17, 17, 15 };
+    case 'H': return { 17, 17, 17, 31, 17, 17, 17 };
+    case 'I': return { 14, 4, 4, 4, 4, 4, 14 };
+    case 'J': return { 7, 2, 2, 2, 18, 18, 12 };
+    case 'K': return { 17, 18, 20, 24, 20, 18, 17 };
+    case 'L': return { 16, 16, 16, 16, 16, 16, 31 };
+    case 'M': return { 17, 27, 21, 21, 17, 17, 17 };
+    case 'N': return { 17, 25, 21, 19, 17, 17, 17 };
+    case 'O': return { 14, 17, 17, 17, 17, 17, 14 };
+    case 'P': return { 30, 17, 17, 30, 16, 16, 16 };
+    case 'Q': return { 14, 17, 17, 17, 21, 18, 13 };
+    case 'R': return { 30, 17, 17, 30, 20, 18, 17 };
+    case 'S': return { 15, 16, 16, 14, 1, 1, 30 };
+    case 'T': return { 31, 4, 4, 4, 4, 4, 4 };
+    case 'U': return { 17, 17, 17, 17, 17, 17, 14 };
+    case 'V': return { 17, 17, 17, 17, 17, 10, 4 };
+    case 'W': return { 17, 17, 17, 21, 21, 21, 10 };
+    case 'X': return { 17, 17, 10, 4, 10, 17, 17 };
+    case 'Y': return { 17, 17, 10, 4, 4, 4, 4 };
+    case 'Z': return { 31, 1, 2, 4, 8, 16, 31 };
+    case '0': return { 14, 17, 19, 21, 25, 17, 14 };
+    case '1': return { 4, 12, 4, 4, 4, 4, 14 };
+    case '2': return { 14, 17, 1, 2, 4, 8, 31 };
+    case '3': return { 30, 1, 1, 14, 1, 1, 30 };
+    case '4': return { 2, 6, 10, 18, 31, 2, 2 };
+    case '5': return { 31, 16, 16, 30, 1, 1, 30 };
+    case '6': return { 14, 16, 16, 30, 17, 17, 14 };
+    case '7': return { 31, 1, 2, 4, 8, 8, 8 };
+    case '8': return { 14, 17, 17, 14, 17, 17, 14 };
+    case '9': return { 14, 17, 17, 15, 1, 1, 14 };
+    case '&': return { 12, 18, 20, 8, 21, 18, 13 };
+    case '.': return { 0, 0, 0, 0, 0, 12, 12 };
+    case ',': return { 0, 0, 0, 0, 12, 12, 8 };
+    case ':': return { 0, 12, 12, 0, 12, 12, 0 };
+    case '-': return { 0, 0, 0, 31, 0, 0, 0 };
+    case '+': return { 0, 4, 4, 31, 4, 4, 0 };
+    case '_': return { 0, 0, 0, 0, 0, 0, 31 };
+    case '/': return { 1, 2, 2, 4, 8, 8, 16 };
+    case '\'': return { 4, 4, 8, 0, 0, 0, 0 };
+    case '!': return { 4, 4, 4, 4, 4, 0, 4 };
+    default: return {};
+    }
+}
+
+std::array<uint8_t, 128 * 64> createFontAtlas() {
+    std::array<uint8_t, 128 * 64> pixels{};
+    for (unsigned int character = 0; character < 128; ++character) {
+        const auto pattern = glyphPattern(static_cast<unsigned char>(character));
+        const size_t originX = (character % 16) * 8;
+        const size_t originY = (character / 16) * 8;
+        for (size_t y = 0; y < pattern.size(); ++y) {
+            for (size_t x = 0; x < 5; ++x) {
+                if ((pattern[y] & (1u << (4 - x))) != 0) {
+                    pixels[(originY + y) * 128 + originX + x + 1] = 255;
+                }
+            }
+        }
+    }
+    pixels[63 * 128 + 127] = 255;
+    return pixels;
+}
 
 std::vector<VkLayerProperties> availableLayers() {
     uint32_t count = 0;
@@ -120,6 +240,16 @@ bool hasInstanceExtension(const std::vector<VkExtensionProperties>& extensions, 
         return std::strcmp(extension.extensionName, requested) == 0;
     });
 }
+
+const char* physicalDeviceTypeName(VkPhysicalDeviceType type) {
+    switch (type) {
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "DISCRETE_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "VIRTUAL_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU";
+    default: return "OTHER";
+    }
+}
 }
 
 struct VulkanRenderer::Impl {
@@ -127,6 +257,8 @@ struct VulkanRenderer::Impl {
     VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties selectedDeviceProperties{};
+    uint64_t selectedDeviceLocalMemoryMb = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue graphicsQueue = VK_NULL_HANDLE;
     VkQueue presentQueue = VK_NULL_HANDLE;
@@ -134,6 +266,7 @@ struct VulkanRenderer::Impl {
     VkFormat swapchainFormat = VK_FORMAT_UNDEFINED;
     VkExtent2D swapchainExtent{};
     std::vector<VkImage> swapchainImages;
+    std::vector<VkSemaphore> renderFinishedSemaphores;
     std::vector<VkImageView> swapchainImageViews;
     std::vector<VkImage> depthImages;
     std::vector<VkDeviceMemory> depthImageMemories;
@@ -142,15 +275,37 @@ struct VulkanRenderer::Impl {
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline graphicsPipeline = VK_NULL_HANDLE;
+    VkDescriptorSetLayout uiDescriptorSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool uiDescriptorPool = VK_NULL_HANDLE;
+    VkDescriptorSet uiDescriptorSet = VK_NULL_HANDLE;
+    VkSampler uiSampler = VK_NULL_HANDLE;
+    VkImage uiFontImage = VK_NULL_HANDLE;
+    VkDeviceMemory uiFontMemory = VK_NULL_HANDLE;
+    VkImageView uiFontImageView = VK_NULL_HANDLE;
+    VkPipelineLayout uiPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline uiPipeline = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<FrameData, FramesInFlight> frames{};
+    WorldMeshCache worldMeshCache;
     std::vector<VkFence> imagesInFlight;
     uint32_t currentFrame = 0;
     uint32_t requestedWidth = 0;
     uint32_t requestedHeight = 0;
     HWND window = nullptr;
     bool debugUtilsEnabled = false;
+    std::unordered_map<ChunkPos, bool, ChunkPosHash> occlusionResults;
+    std::chrono::steady_clock::time_point fpsWindowStart = std::chrono::steady_clock::now();
+    uint32_t fpsWindowFrames = 0;
+    float lastCameraX = 0.0f;
+    float lastCameraY = 0.0f;
+    float lastCameraZ = 0.0f;
+    float lastCameraPitch = 0.0f;
+    float lastCameraYaw = 0.0f;
+    bool hasLastCamera = false;
+    World* lastWorld = nullptr;
+    uint64_t lastWorldVisibilityRevision = 0;
+    std::chrono::steady_clock::time_point lastFrameStart = std::chrono::steady_clock::now();
 
     ~Impl() {
         cleanup();
@@ -165,6 +320,7 @@ struct VulkanRenderer::Impl {
         selectPhysicalDevice();
         createLogicalDevice();
         createCommandPool();
+        createFontResources();
         createSwapchainResources(width, height);
         createFrameResources();
     }
@@ -173,6 +329,7 @@ struct VulkanRenderer::Impl {
         if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
         destroyFrameResources();
         destroySwapchainResources();
+        destroyFontResources();
         if (commandPool != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
             vkDestroyCommandPool(device, commandPool, nullptr);
             commandPool = VK_NULL_HANDLE;
@@ -213,6 +370,8 @@ struct VulkanRenderer::Impl {
 
         const auto layers = availableLayers();
         const bool validationEnabled = hasLayer(layers, ValidationLayer);
+        std::cout << "Vulkan validation layer: "
+            << (validationEnabled ? "enabled" : "unavailable") << std::endl;
         const char* enabledLayer = ValidationLayer;
 
         VkApplicationInfo applicationInfo{};
@@ -314,21 +473,65 @@ struct VulkanRenderer::Impl {
 
         std::vector<VkPhysicalDevice> devices(count);
         checkVk(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "Reading Vulkan devices");
+        bool hardwareGpuAvailable = false;
         for (VkPhysicalDevice candidate : devices) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(candidate, &properties);
+            if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) hardwareGpuAvailable = true;
+        }
+
+        struct Candidate {
+            VkPhysicalDevice device = VK_NULL_HANDLE;
+            VkPhysicalDeviceProperties properties{};
+            uint64_t localMemoryMb = 0;
+            uint64_t score = 0;
+        };
+        std::optional<Candidate> bestCandidate;
+        for (VkPhysicalDevice candidate : devices) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(candidate, &properties);
+            VkPhysicalDeviceMemoryProperties memoryProperties{};
+            vkGetPhysicalDeviceMemoryProperties(candidate, &memoryProperties);
+            uint64_t localMemoryBytes = 0;
+            for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap) {
+                if ((memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                    localMemoryBytes += memoryProperties.memoryHeaps[heap].size;
+                }
+            }
+            const uint64_t localMemoryMb = localMemoryBytes / (1024u * 1024u);
+
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && hardwareGpuAvailable) continue;
             if (!findQueueFamilies(candidate).complete() || !supportsSwapchainExtension(candidate)) continue;
             const SwapchainSupport support = querySwapchainSupport(candidate);
             if (support.formats.empty() || support.presentModes.empty()) continue;
-
-            VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(candidate, &properties);
             if (properties.apiVersion < VK_API_VERSION_1_0) continue;
 
-            physicalDevice = candidate;
-            break;
+            uint64_t baseScore = 0;
+            switch (properties.deviceType) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: baseScore = 100000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: baseScore = 10000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: baseScore = 1000; break;
+            default: break;
+            }
+            const Candidate scored{
+                candidate,
+                properties,
+                localMemoryMb,
+                baseScore + localMemoryMb + properties.limits.maxImageDimension2D
+            };
+            if (!bestCandidate.has_value() || scored.score > bestCandidate->score) {
+                bestCandidate = scored;
+            }
         }
-        if (physicalDevice == VK_NULL_HANDLE) {
+        if (!bestCandidate.has_value()) {
             throw std::runtime_error("No Vulkan device supports graphics, presentation, and swapchains.");
         }
+        physicalDevice = bestCandidate->device;
+        selectedDeviceProperties = bestCandidate->properties;
+        selectedDeviceLocalMemoryMb = bestCandidate->localMemoryMb;
+        std::cout << "Selected Vulkan GPU: " << selectedDeviceProperties.deviceName
+            << " (" << physicalDeviceTypeName(selectedDeviceProperties.deviceType)
+            << ", " << selectedDeviceLocalMemoryMb << " MB device-local memory)" << std::endl;
 
         depthFormat = chooseDepthFormat();
     }
@@ -481,6 +684,189 @@ struct VulkanRenderer::Impl {
         VkImageView view = VK_NULL_HANDLE;
         checkVk(vkCreateImageView(device, &viewInfo, nullptr, &view), "Creating Vulkan image view");
         return view;
+    }
+
+    void createFontResources() {
+        VkDescriptorSetLayoutBinding samplerBinding{};
+        samplerBinding.binding = 0;
+        samplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        samplerBinding.descriptorCount = 1;
+        samplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.bindingCount = 1;
+        layoutInfo.pBindings = &samplerBinding;
+        checkVk(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &uiDescriptorSetLayout),
+            "Creating UI descriptor-set layout");
+
+        VkSamplerCreateInfo samplerInfo{};
+        samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        samplerInfo.magFilter = VK_FILTER_NEAREST;
+        samplerInfo.minFilter = VK_FILTER_NEAREST;
+        samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.maxLod = 0.0f;
+        checkVk(vkCreateSampler(device, &samplerInfo, nullptr, &uiSampler), "Creating UI font sampler");
+
+        createImage(
+            128,
+            64,
+            VK_FORMAT_R8_UNORM,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            uiFontImage,
+            uiFontMemory);
+
+        VkBuffer stagingBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkCommandBuffer uploadCommandBuffer = VK_NULL_HANDLE;
+        try {
+            const auto pixels = createFontAtlas();
+            createBuffer(
+                pixels.size(),
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                stagingBuffer,
+                stagingMemory);
+            void* mappedPixels = nullptr;
+            checkVk(vkMapMemory(device, stagingMemory, 0, pixels.size(), 0, &mappedPixels),
+                "Mapping UI font staging buffer");
+            std::memcpy(mappedPixels, pixels.data(), pixels.size());
+            vkUnmapMemory(device, stagingMemory);
+
+            VkCommandBufferAllocateInfo allocationInfo{};
+            allocationInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocationInfo.commandPool = commandPool;
+            allocationInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocationInfo.commandBufferCount = 1;
+            checkVk(vkAllocateCommandBuffers(device, &allocationInfo, &uploadCommandBuffer),
+                "Allocating UI texture upload command buffer");
+            VkCommandBufferBeginInfo beginInfo{};
+            beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            checkVk(vkBeginCommandBuffer(uploadCommandBuffer, &beginInfo), "Beginning UI texture upload");
+
+            VkImageMemoryBarrier toTransfer{};
+            toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toTransfer.image = uiFontImage;
+            toTransfer.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                uploadCommandBuffer,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0, nullptr,
+                0, nullptr,
+                1, &toTransfer);
+
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            copy.imageExtent = { 128, 64, 1 };
+            vkCmdCopyBufferToImage(
+                uploadCommandBuffer, stagingBuffer, uiFontImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+            VkImageMemoryBarrier toShader{};
+            toShader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            toShader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toShader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            toShader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toShader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toShader.image = uiFontImage;
+            toShader.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            toShader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toShader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(
+                uploadCommandBuffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0,
+                0, nullptr,
+                0, nullptr,
+                1, &toShader);
+            checkVk(vkEndCommandBuffer(uploadCommandBuffer), "Ending UI texture upload");
+            VkSubmitInfo submitInfo{};
+            submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submitInfo.commandBufferCount = 1;
+            submitInfo.pCommandBuffers = &uploadCommandBuffer;
+            checkVk(vkQueueSubmit(graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE), "Uploading UI font texture");
+            checkVk(vkQueueWaitIdle(graphicsQueue), "Waiting for UI font upload");
+        } catch (...) {
+            if (uploadCommandBuffer != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(device, commandPool, 1, &uploadCommandBuffer);
+            }
+            if (stagingBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device, stagingBuffer, nullptr);
+            if (stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device, stagingMemory, nullptr);
+            throw;
+        }
+        vkFreeCommandBuffers(device, commandPool, 1, &uploadCommandBuffer);
+        vkDestroyBuffer(device, stagingBuffer, nullptr);
+        vkFreeMemory(device, stagingMemory, nullptr);
+
+        uiFontImageView = createImageView(uiFontImage, VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+        VkDescriptorPoolSize poolSize{};
+        poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        poolSize.descriptorCount = 1;
+        VkDescriptorPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        poolInfo.maxSets = 1;
+        poolInfo.poolSizeCount = 1;
+        poolInfo.pPoolSizes = &poolSize;
+        checkVk(vkCreateDescriptorPool(device, &poolInfo, nullptr, &uiDescriptorPool),
+            "Creating UI descriptor pool");
+        VkDescriptorSetAllocateInfo setInfo{};
+        setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        setInfo.descriptorPool = uiDescriptorPool;
+        setInfo.descriptorSetCount = 1;
+        setInfo.pSetLayouts = &uiDescriptorSetLayout;
+        checkVk(vkAllocateDescriptorSets(device, &setInfo, &uiDescriptorSet),
+            "Allocating UI descriptor set");
+        VkDescriptorImageInfo imageInfo{};
+        imageInfo.sampler = uiSampler;
+        imageInfo.imageView = uiFontImageView;
+        imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = uiDescriptorSet;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &imageInfo;
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    }
+
+    void destroyFontResources() {
+        if (device == VK_NULL_HANDLE) return;
+        if (uiDescriptorPool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device, uiDescriptorPool, nullptr);
+            uiDescriptorPool = VK_NULL_HANDLE;
+            uiDescriptorSet = VK_NULL_HANDLE;
+        }
+        if (uiDescriptorSetLayout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, uiDescriptorSetLayout, nullptr);
+            uiDescriptorSetLayout = VK_NULL_HANDLE;
+        }
+        if (uiSampler != VK_NULL_HANDLE) {
+            vkDestroySampler(device, uiSampler, nullptr);
+            uiSampler = VK_NULL_HANDLE;
+        }
+        if (uiFontImageView != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, uiFontImageView, nullptr);
+            uiFontImageView = VK_NULL_HANDLE;
+        }
+        if (uiFontImage != VK_NULL_HANDLE) {
+            vkDestroyImage(device, uiFontImage, nullptr);
+            uiFontImage = VK_NULL_HANDLE;
+        }
+        if (uiFontMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, uiFontMemory, nullptr);
+            uiFontMemory = VK_NULL_HANDLE;
+        }
     }
 
     VkShaderModule createShaderModule(const char* filename) {
@@ -678,7 +1064,7 @@ struct VulkanRenderer::Impl {
         rasterizer.depthClampEnable = VK_FALSE;
         rasterizer.rasterizerDiscardEnable = VK_FALSE;
         rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-        rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
         rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rasterizer.depthBiasEnable = VK_FALSE;
         rasterizer.lineWidth = 1.0f;
@@ -705,7 +1091,7 @@ struct VulkanRenderer::Impl {
         colorBlending.pAttachments = &colorBlendAttachment;
 
         VkPushConstantRange pushConstantRange{};
-        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         pushConstantRange.offset = 0;
         pushConstantRange.size = sizeof(PushConstants);
         VkPipelineLayoutCreateInfo layoutInfo{};
@@ -736,6 +1122,110 @@ struct VulkanRenderer::Impl {
         vkDestroyShaderModule(device, fragmentShader, nullptr);
         vkDestroyShaderModule(device, vertexShader, nullptr);
         checkVk(pipelineResult, "Creating Vulkan graphics pipeline");
+    }
+
+    void createUiPipeline() {
+        VkShaderModule vertexShader = createShaderModule("ui.vert.spv");
+        VkShaderModule fragmentShader = VK_NULL_HANDLE;
+        try {
+            fragmentShader = createShaderModule("ui.frag.spv");
+        } catch (...) {
+            vkDestroyShaderModule(device, vertexShader, nullptr);
+            throw;
+        }
+
+        const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                VK_SHADER_STAGE_VERTEX_BIT, vertexShader, "main", nullptr },
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, "main", nullptr }
+        }};
+        VkVertexInputBindingDescription binding{};
+        binding.binding = 0;
+        binding.stride = sizeof(UiVertex);
+        binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        const std::array<VkVertexInputAttributeDescription, 3> attributes{{
+            { 0, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<uint32_t>(offsetof(UiVertex, x)) },
+            { 1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<uint32_t>(offsetof(UiVertex, u)) },
+            { 2, 0, VK_FORMAT_R8G8B8A8_UNORM, static_cast<uint32_t>(offsetof(UiVertex, r)) }
+        }};
+        VkPipelineVertexInputStateCreateInfo vertexInput{};
+        vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vertexInput.vertexBindingDescriptionCount = 1;
+        vertexInput.pVertexBindingDescriptions = &binding;
+        vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size());
+        vertexInput.pVertexAttributeDescriptions = attributes.data();
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+        inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewportState{};
+        viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewportState.viewportCount = 1;
+        viewportState.scissorCount = 1;
+        const VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkPipelineDynamicStateCreateInfo dynamicState{};
+        dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamicState.dynamicStateCount = 2;
+        dynamicState.pDynamicStates = dynamicStates;
+        VkPipelineRasterizationStateCreateInfo rasterizer{};
+        rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
+        rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterizer.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo multisampling{};
+        multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo depthStencil{};
+        depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        depthStencil.depthTestEnable = VK_FALSE;
+        depthStencil.depthWriteEnable = VK_FALSE;
+        VkPipelineColorBlendAttachmentState blendAttachment{};
+        blendAttachment.blendEnable = VK_TRUE;
+        blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo blending{};
+        blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        blending.attachmentCount = 1;
+        blending.pAttachments = &blendAttachment;
+
+        VkPushConstantRange pushRange{};
+        pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushRange.size = sizeof(UiPushConstants);
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &uiDescriptorSetLayout;
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &pushRange;
+        checkVk(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &uiPipelineLayout),
+            "Creating UI pipeline layout");
+
+        VkGraphicsPipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
+        pipelineInfo.pStages = stages.data();
+        pipelineInfo.pVertexInputState = &vertexInput;
+        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pViewportState = &viewportState;
+        pipelineInfo.pRasterizationState = &rasterizer;
+        pipelineInfo.pMultisampleState = &multisampling;
+        pipelineInfo.pDepthStencilState = &depthStencil;
+        pipelineInfo.pColorBlendState = &blending;
+        pipelineInfo.pDynamicState = &dynamicState;
+        pipelineInfo.layout = uiPipelineLayout;
+        pipelineInfo.renderPass = renderPass;
+        pipelineInfo.subpass = 0;
+        const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &uiPipeline);
+        vkDestroyShaderModule(device, fragmentShader, nullptr);
+        vkDestroyShaderModule(device, vertexShader, nullptr);
+        checkVk(result, "Creating Vulkan UI pipeline");
     }
 
     void createDepthResources() {
@@ -777,6 +1267,13 @@ struct VulkanRenderer::Impl {
 
     void createSwapchainResources(uint32_t width, uint32_t height) {
         createSwapchain(width, height);
+        renderFinishedSemaphores.resize(swapchainImages.size(), VK_NULL_HANDLE);
+        VkSemaphoreCreateInfo semaphoreInfo{};
+        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        for (VkSemaphore& semaphore : renderFinishedSemaphores) {
+            checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore),
+                "Creating swapchain-image render-finished semaphore");
+        }
         swapchainImageViews.resize(swapchainImages.size(), VK_NULL_HANDLE);
         for (size_t index = 0; index < swapchainImages.size(); ++index) {
             swapchainImageViews[index] = createImageView(
@@ -784,6 +1281,7 @@ struct VulkanRenderer::Impl {
         }
         createRenderPass();
         createGraphicsPipeline();
+        createUiPipeline();
         createDepthResources();
         createFramebuffers();
         imagesInFlight.assign(swapchainImages.size(), VK_NULL_HANDLE);
@@ -798,6 +1296,14 @@ struct VulkanRenderer::Impl {
         if (graphicsPipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, graphicsPipeline, nullptr);
             graphicsPipeline = VK_NULL_HANDLE;
+        }
+        if (uiPipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device, uiPipeline, nullptr);
+            uiPipeline = VK_NULL_HANDLE;
+        }
+        if (uiPipelineLayout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, uiPipelineLayout, nullptr);
+            uiPipelineLayout = VK_NULL_HANDLE;
         }
         if (pipelineLayout != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -819,6 +1325,10 @@ struct VulkanRenderer::Impl {
         depthImageViews.clear();
         depthImages.clear();
         depthImageMemories.clear();
+        for (VkSemaphore semaphore : renderFinishedSemaphores) {
+            if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device, semaphore, nullptr);
+        }
+        renderFinishedSemaphores.clear();
         for (VkImageView view : swapchainImageViews) {
             if (view != VK_NULL_HANDLE) vkDestroyImageView(device, view, nullptr);
         }
@@ -856,8 +1366,6 @@ struct VulkanRenderer::Impl {
             semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frames[index].imageAvailable),
                 "Creating image-available semaphore");
-            checkVk(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frames[index].renderFinished),
-                "Creating render-finished semaphore");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -881,13 +1389,37 @@ struct VulkanRenderer::Impl {
                 vkFreeMemory(device, frame.vertexMemory, nullptr);
                 frame.vertexMemory = VK_NULL_HANDLE;
             }
+            if (frame.mappedIndices != nullptr && frame.indexMemory != VK_NULL_HANDLE) {
+                vkUnmapMemory(device, frame.indexMemory);
+                frame.mappedIndices = nullptr;
+            }
+            if (frame.indexBuffer != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device, frame.indexBuffer, nullptr);
+                frame.indexBuffer = VK_NULL_HANDLE;
+            }
+            if (frame.indexMemory != VK_NULL_HANDLE) {
+                vkFreeMemory(device, frame.indexMemory, nullptr);
+                frame.indexMemory = VK_NULL_HANDLE;
+            }
+            if (frame.mappedUiVertices != nullptr && frame.uiVertexMemory != VK_NULL_HANDLE) {
+                vkUnmapMemory(device, frame.uiVertexMemory);
+                frame.mappedUiVertices = nullptr;
+            }
+            if (frame.uiVertexBuffer != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device, frame.uiVertexBuffer, nullptr);
+                frame.uiVertexBuffer = VK_NULL_HANDLE;
+            }
+            if (frame.uiVertexMemory != VK_NULL_HANDLE) {
+                vkFreeMemory(device, frame.uiVertexMemory, nullptr);
+                frame.uiVertexMemory = VK_NULL_HANDLE;
+            }
+            if (frame.occlusionQueries != VK_NULL_HANDLE) {
+                vkDestroyQueryPool(device, frame.occlusionQueries, nullptr);
+                frame.occlusionQueries = VK_NULL_HANDLE;
+            }
             if (frame.imageAvailable != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device, frame.imageAvailable, nullptr);
                 frame.imageAvailable = VK_NULL_HANDLE;
-            }
-            if (frame.renderFinished != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device, frame.renderFinished, nullptr);
-                frame.renderFinished = VK_NULL_HANDLE;
             }
             if (frame.inFlight != VK_NULL_HANDLE) {
                 vkDestroyFence(device, frame.inFlight, nullptr);
@@ -895,7 +1427,98 @@ struct VulkanRenderer::Impl {
             }
             frame.commandBuffer = VK_NULL_HANDLE;
             frame.vertexCapacity = 0;
+            frame.indexCapacity = 0;
+            frame.uiVertexCapacity = 0;
+            frame.queryCapacity = 0;
+            frame.queriedChunks.clear();
         }
+    }
+
+    void ensureOcclusionQueries(FrameData& frame, uint32_t queryCount) {
+        if (queryCount <= frame.queryCapacity) return;
+        if (frame.occlusionQueries != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(device, frame.occlusionQueries, nullptr);
+            frame.occlusionQueries = VK_NULL_HANDLE;
+        }
+
+        VkQueryPoolCreateInfo queryPoolInfo{};
+        queryPoolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        queryPoolInfo.queryType = VK_QUERY_TYPE_OCCLUSION;
+        queryPoolInfo.queryCount = queryCount;
+        checkVk(vkCreateQueryPool(device, &queryPoolInfo, nullptr, &frame.occlusionQueries),
+            "Creating chunk occlusion-query pool");
+        frame.queryCapacity = queryCount;
+        frame.queryResults.resize(queryCount);
+        frame.queriedChunks.reserve(queryCount);
+    }
+
+    void consumeOcclusionQueries(FrameData& frame) {
+        if (frame.queriedChunks.empty()) return;
+        frame.queryResults.resize(frame.queriedChunks.size());
+        const VkResult result = vkGetQueryPoolResults(
+            device,
+            frame.occlusionQueries,
+            0,
+            static_cast<uint32_t>(frame.queryResults.size()),
+            frame.queryResults.size() * sizeof(frame.queryResults.front()),
+            frame.queryResults.data(),
+            sizeof(frame.queryResults.front()),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (result == VK_NOT_READY) return;
+        checkVk(result, "Reading chunk occlusion-query results");
+        for (size_t index = 0; index < frame.queryResults.size(); ++index) {
+            if (frame.queryResults[index][1] == 0) continue;
+            occlusionResults[frame.queriedChunks[index]] = frame.queryResults[index][0] == 0;
+        }
+    }
+
+    void updateCameraOcclusionState(const Camera& camera) {
+        constexpr float positionInvalidationThreshold = 16.0f;
+        constexpr float angleInvalidationThreshold = 45.0f;
+        const bool moved = !hasLastCamera ||
+            std::abs(camera.x - lastCameraX) > positionInvalidationThreshold ||
+            std::abs(camera.y - lastCameraY) > positionInvalidationThreshold ||
+            std::abs(camera.z - lastCameraZ) > positionInvalidationThreshold ||
+            std::abs(camera.pitch - lastCameraPitch) > angleInvalidationThreshold ||
+            std::abs(camera.yaw - lastCameraYaw) > angleInvalidationThreshold;
+        if (moved) {
+            occlusionResults.clear();
+            for (FrameData& frame : frames) frame.queriedChunks.clear();
+            lastCameraX = camera.x;
+            lastCameraY = camera.y;
+            lastCameraZ = camera.z;
+            lastCameraPitch = camera.pitch;
+            lastCameraYaw = camera.yaw;
+            hasLastCamera = true;
+        }
+    }
+
+    void updateWindowTitle(
+        const WorldRenderStats& stats,
+        World* world,
+        float cpuFrameMs) {
+        ++fpsWindowFrames;
+        const auto now = std::chrono::steady_clock::now();
+        const std::chrono::duration<float> elapsed = now - fpsWindowStart;
+        if (elapsed.count() < 1.0f) return;
+
+        const uint32_t fps = static_cast<uint32_t>(std::lround(fpsWindowFrames / elapsed.count()));
+        char title[512]{};
+        std::snprintf(
+            title,
+            sizeof(title),
+            "BlockHorizon | FPS %u | CPU Frame %.2f ms | Drawn/Ready/TotalRAM Chunks %zu/%zu/%zu | LOD0/LODMap Sections %zu/%zu | Vertices %zu",
+            fps,
+            cpuFrameMs,
+            stats.drawnSections,
+            stats.readyChunks,
+            stats.totalRamChunks,
+            stats.lod0Sections,
+            stats.lod1Sections + stats.lod2Sections,
+            stats.renderedVertices);
+        SetWindowTextA(window, title);
+        fpsWindowFrames = 0;
+        fpsWindowStart = now;
     }
 
     void ensureVertexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
@@ -929,18 +1552,89 @@ struct VulkanRenderer::Impl {
         frame.vertexCapacity = capacity;
     }
 
+    void ensureIndexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
+        if (requiredSize <= frame.indexCapacity) return;
+        if (frame.mappedIndices != nullptr) {
+            vkUnmapMemory(device, frame.indexMemory);
+            frame.mappedIndices = nullptr;
+        }
+        if (frame.indexBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device, frame.indexBuffer, nullptr);
+        if (frame.indexMemory != VK_NULL_HANDLE) vkFreeMemory(device, frame.indexMemory, nullptr);
+        frame.indexBuffer = VK_NULL_HANDLE;
+        frame.indexMemory = VK_NULL_HANDLE;
+        frame.indexCapacity = 0;
+
+        VkDeviceSize capacity = 4096;
+        while (capacity < requiredSize) {
+            if (capacity > std::numeric_limits<VkDeviceSize>::max() / 2) {
+                capacity = requiredSize;
+                break;
+            }
+            capacity *= 2;
+        }
+        createBuffer(
+            capacity,
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            frame.indexBuffer,
+            frame.indexMemory);
+        checkVk(vkMapMemory(device, frame.indexMemory, 0, capacity, 0, &frame.mappedIndices),
+            "Mapping Vulkan index buffer");
+        frame.indexCapacity = capacity;
+    }
+
+    void ensureUiVertexBuffer(FrameData& frame, VkDeviceSize requiredSize) {
+        if (requiredSize <= frame.uiVertexCapacity) return;
+        if (frame.mappedUiVertices != nullptr) {
+            vkUnmapMemory(device, frame.uiVertexMemory);
+            frame.mappedUiVertices = nullptr;
+        }
+        if (frame.uiVertexBuffer != VK_NULL_HANDLE) vkDestroyBuffer(device, frame.uiVertexBuffer, nullptr);
+        if (frame.uiVertexMemory != VK_NULL_HANDLE) vkFreeMemory(device, frame.uiVertexMemory, nullptr);
+        frame.uiVertexBuffer = VK_NULL_HANDLE;
+        frame.uiVertexMemory = VK_NULL_HANDLE;
+        frame.uiVertexCapacity = 0;
+
+        VkDeviceSize capacity = 4096;
+        while (capacity < requiredSize) {
+            if (capacity > std::numeric_limits<VkDeviceSize>::max() / 2) {
+                capacity = requiredSize;
+                break;
+            }
+            capacity *= 2;
+        }
+        createBuffer(
+            capacity,
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            frame.uiVertexBuffer,
+            frame.uiVertexMemory);
+        checkVk(vkMapMemory(device, frame.uiVertexMemory, 0, capacity, 0, &frame.mappedUiVertices),
+            "Mapping Vulkan UI vertex buffer");
+        frame.uiVertexCapacity = capacity;
+    }
+
     void recordCommandBuffer(
         FrameData& frame,
         uint32_t imageIndex,
         const Matrix4& viewProjection,
-        const std::vector<ChunkDrawRange>& ranges) {
+        const Camera& camera,
+        bool cameraUnderwater,
+        const std::vector<ChunkDrawRange>& ranges,
+        const std::vector<UiVertex>& uiVertices) {
         checkVk(vkResetCommandBuffer(frame.commandBuffer, 0), "Resetting Vulkan command buffer");
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         checkVk(vkBeginCommandBuffer(frame.commandBuffer, &beginInfo), "Beginning Vulkan command buffer");
+        frame.queriedChunks.clear();
+        if (!ranges.empty()) {
+            vkCmdResetQueryPool(frame.commandBuffer, frame.occlusionQueries, 0, static_cast<uint32_t>(ranges.size()));
+        }
 
         std::array<VkClearValue, 2> clearValues{};
-        clearValues[0].color = { { 0.53f, 0.81f, 0.92f, 1.0f } };
+        clearValues[0].color = cameraUnderwater
+            ? VkClearColorValue{ { 0.025f, 0.14f, 0.26f, 1.0f } }
+            : VkClearColorValue{ { 0.53f, 0.81f, 0.92f, 1.0f } };
         clearValues[1].depthStencil = { 1.0f, 0 };
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -964,6 +1658,8 @@ struct VulkanRenderer::Impl {
         if (!ranges.empty()) {
             const VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(frame.commandBuffer, 0, 1, &frame.vertexBuffer, &offset);
+            vkCmdBindIndexBuffer(frame.commandBuffer, frame.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            uint32_t queryIndex = 0;
             for (const ChunkDrawRange& range : ranges) {
                 PushConstants constants{};
                 std::copy(viewProjection.values.begin(), viewProjection.values.end(), constants.viewProjection);
@@ -971,15 +1667,49 @@ struct VulkanRenderer::Impl {
                 constants.chunkOffset[1] = range.offsetY;
                 constants.chunkOffset[2] = range.offsetZ;
                 constants.chunkOffset[3] = 0.0f;
+                constants.cameraWater[0] = camera.x;
+                constants.cameraWater[1] = camera.y;
+                constants.cameraWater[2] = camera.z;
+                constants.cameraWater[3] = cameraUnderwater ? 1.0f : 0.0f;
                 vkCmdPushConstants(
                     frame.commandBuffer,
                     pipelineLayout,
-                    VK_SHADER_STAGE_VERTEX_BIT,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                     0,
                     sizeof(constants),
                     &constants);
-                vkCmdDraw(frame.commandBuffer, range.vertexCount, 1, range.firstVertex, 0);
+                vkCmdBeginQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex, 0);
+                vkCmdDrawIndexed(frame.commandBuffer, range.indexCount, 1, range.firstIndex, 0, 0);
+                vkCmdEndQuery(frame.commandBuffer, frame.occlusionQueries, queryIndex);
+                frame.queriedChunks.push_back({ range.chunkX, range.chunkY, range.chunkZ });
+                ++queryIndex;
             }
+        }
+        if (!uiVertices.empty()) {
+            vkCmdBindPipeline(frame.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipeline);
+            const VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(frame.commandBuffer, 0, 1, &frame.uiVertexBuffer, &offset);
+            vkCmdBindDescriptorSets(
+                frame.commandBuffer,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                uiPipelineLayout,
+                0,
+                1,
+                &uiDescriptorSet,
+                0,
+                nullptr);
+            const UiPushConstants constants{ {
+                static_cast<float>(swapchainExtent.width),
+                static_cast<float>(swapchainExtent.height)
+            } };
+            vkCmdPushConstants(
+                frame.commandBuffer,
+                uiPipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT,
+                0,
+                sizeof(constants),
+                &constants);
+            vkCmdDraw(frame.commandBuffer, static_cast<uint32_t>(uiVertices.size()), 1, 0, 0);
         }
         vkCmdEndRenderPass(frame.commandBuffer);
         checkVk(vkEndCommandBuffer(frame.commandBuffer), "Ending Vulkan command buffer");
@@ -1001,34 +1731,85 @@ struct VulkanRenderer::Impl {
         int64_t playerChunkZ,
         int renderDistance,
         uint32_t width,
-        uint32_t height) {
+        uint32_t height,
+        const std::vector<UiVertex>& uiVertices) {
         if (width == 0 || height == 0) return;
         if (width != requestedWidth || height != requestedHeight) {
             recreateSwapchain(width, height);
         }
 
+        const auto frameStart = std::chrono::steady_clock::now();
+        const float frameTimeMs = std::chrono::duration<float, std::milli>(
+            frameStart - lastFrameStart).count();
+        lastFrameStart = frameStart;
         FrameData& frame = frames[currentFrame];
         checkVk(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX), "Waiting for frame fence");
+        if (world != lastWorld) {
+            occlusionResults.clear();
+            for (FrameData& pendingFrame : frames) pendingFrame.queriedChunks.clear();
+            hasLastCamera = false;
+            lastWorld = world;
+            lastWorldVisibilityRevision = world == nullptr ? 0 : world->getVisibilityRevision();
+        }
+        if (world != nullptr && lastWorldVisibilityRevision != world->getVisibilityRevision()) {
+            occlusionResults.clear();
+            for (FrameData& pendingFrame : frames) pendingFrame.queriedChunks.clear();
+            lastWorldVisibilityRevision = world->getVisibilityRevision();
+        }
+        if (world != nullptr) updateCameraOcclusionState(camera);
+        consumeOcclusionQueries(frame);
 
         const float aspectRatio = static_cast<float>(swapchainExtent.width) /
             static_cast<float>(swapchainExtent.height);
         const Matrix4 viewProjection = camera.viewProjection(aspectRatio);
-        std::vector<Vertex> vertices;
-        std::vector<ChunkDrawRange> ranges;
+        const bool cameraUnderwater = world != nullptr &&
+            world->getBlockWorldId(
+                static_cast<int64_t>(std::floor(camera.x)),
+                static_cast<int64_t>(std::floor(camera.y)),
+                static_cast<int64_t>(std::floor(camera.z))) == 10;
+        WorldRenderStats stats;
+        const auto collectStart = std::chrono::steady_clock::now();
         collectWorldMeshes(
+            worldMeshCache,
             world,
             playerChunkX,
             playerChunkZ,
             renderDistance,
             viewProjection,
-            vertices,
-            ranges);
+            stats,
+            occlusionResults);
+        const float collectMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - collectStart).count();
 
-        if (!vertices.empty()) {
-            const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(vertices.size() * sizeof(Vertex));
-            ensureVertexBuffer(frame, vertexDataSize);
-            std::memcpy(frame.mappedVertices, vertices.data(), static_cast<size_t>(vertexDataSize));
+        if (frame.meshGeneration != worldMeshCache.geometryGeneration) {
+            if (!worldMeshCache.vertices.empty()) {
+                const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(
+                    worldMeshCache.vertices.size() * sizeof(Vertex));
+                ensureVertexBuffer(frame, vertexDataSize);
+                std::memcpy(frame.mappedVertices, worldMeshCache.vertices.data(),
+                    static_cast<size_t>(vertexDataSize));
+            }
+            if (!worldMeshCache.indices.empty()) {
+                const VkDeviceSize indexDataSize = static_cast<VkDeviceSize>(
+                    worldMeshCache.indices.size() * sizeof(uint32_t));
+                ensureIndexBuffer(frame, indexDataSize);
+                std::memcpy(frame.mappedIndices, worldMeshCache.indices.data(),
+                    static_cast<size_t>(indexDataSize));
+            }
+            frame.meshGeneration = worldMeshCache.geometryGeneration;
         }
+        for (const CachedChunkMesh& section : worldMeshCache.sections) {
+            section.chunk->markReadyToRender(section.lod, section.mesh);
+        }
+        if (!uiVertices.empty()) {
+            if (uiVertices.size() > std::numeric_limits<uint32_t>::max()) {
+                throw std::length_error("UI vertex count exceeds Vulkan's draw limit.");
+            }
+            const VkDeviceSize uiDataSize = static_cast<VkDeviceSize>(uiVertices.size() * sizeof(UiVertex));
+            ensureUiVertexBuffer(frame, uiDataSize);
+            std::memcpy(frame.mappedUiVertices, uiVertices.data(), static_cast<size_t>(uiDataSize));
+        }
+        ensureOcclusionQueries(frame, static_cast<uint32_t>(worldMeshCache.visibleRanges.size()));
 
         uint32_t imageIndex = 0;
         const VkResult acquireResult = vkAcquireNextImageKHR(
@@ -1046,7 +1827,12 @@ struct VulkanRenderer::Impl {
                 "Waiting for swapchain image fence");
         }
         imagesInFlight[imageIndex] = frame.inFlight;
-        recordCommandBuffer(frame, imageIndex, viewProjection, ranges);
+        recordCommandBuffer(
+            frame, imageIndex, viewProjection, camera, cameraUnderwater,
+            worldMeshCache.visibleRanges, uiVertices);
+        const float cpuDrawMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - frameStart).count();
+        updateWindowTitle(stats, world, cpuDrawMs);
 
         checkVk(vkResetFences(device, 1, &frame.inFlight), "Resetting frame fence");
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1058,13 +1844,13 @@ struct VulkanRenderer::Impl {
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &frame.commandBuffer;
         submitInfo.signalSemaphoreCount = 1;
-        submitInfo.pSignalSemaphores = &frame.renderFinished;
+        submitInfo.pSignalSemaphores = &renderFinishedSemaphores[imageIndex];
         checkVk(vkQueueSubmit(graphicsQueue, 1, &submitInfo, frame.inFlight), "Submitting Vulkan frame");
 
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = 1;
-        presentInfo.pWaitSemaphores = &frame.renderFinished;
+        presentInfo.pWaitSemaphores = &renderFinishedSemaphores[imageIndex];
         presentInfo.swapchainCount = 1;
         presentInfo.pSwapchains = &swapchain;
         presentInfo.pImageIndices = &imageIndex;
@@ -1094,8 +1880,9 @@ void VulkanRenderer::drawFrame(
     int64_t playerChunkZ,
     int renderDistance,
     uint32_t width,
-    uint32_t height) {
-    implementation->drawFrame(world, camera, playerChunkX, playerChunkZ, renderDistance, width, height);
+    uint32_t height,
+    const std::vector<UiVertex>& uiVertices) {
+    implementation->drawFrame(world, camera, playerChunkX, playerChunkZ, renderDistance, width, height, uiVertices);
 }
 
 void VulkanRenderer::waitIdle() {

@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 project(BlockHorizon LANGUAGES CXX)
+include(CTest)
 
 # ==============================================================================
 # REQUIRED LIBRARY AND TOOL VERSIONS
@@ -74,6 +75,23 @@ set(SOURCES
 
 add_executable(BlockHorizon ${SOURCES})
 
+if(BUILD_TESTING)
+    add_executable(TerrainLogicSmoke
+        tests/terrain_logic_smoke.cpp
+        GraphicsEngine/frustum.cpp
+        GraphicsEngine/worldRender.cpp
+        TerrainLogic/block.cpp
+        TerrainLogic/chunk.cpp
+        TerrainLogic/world.cpp
+        TerrainLogic/generator.cpp
+    )
+    target_include_directories(TerrainLogicSmoke PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine
+        ${CMAKE_CURRENT_SOURCE_DIR}/TerrainLogic
+    )
+    add_test(NAME TerrainLogicSmoke COMMAND TerrainLogicSmoke)
+endif()
+
 target_include_directories(BlockHorizon PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine
     ${CMAKE_CURRENT_SOURCE_DIR}/TerrainLogic
@@ -88,6 +106,8 @@ target_link_libraries(BlockHorizon PRIVATE
 set(SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/world.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/ui.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsEngine/shaders/ui.frag"
 )
 
 set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
