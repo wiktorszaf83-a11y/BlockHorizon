@@ -149,12 +149,39 @@ void World::runMeshWorker()
     }
 }
 
-uint8_t World::getBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ)
+uint8_t World::getBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ) const
 {
-    auto chunk = getChunk(globalX >> 4, globalY >> 4, globalZ >> 4);
+    auto chunk = getChunkShared(globalX >> 4, globalY >> 4, globalZ >> 4);
+    if (chunk == nullptr) return 0;
 
     return chunk->getBlockId(static_cast<uint8_t>(globalX & 15), static_cast<uint8_t>(globalY & 15),
                              static_cast<uint8_t>(globalZ & 15));
+}
+
+bool World::isBlockSolidAt(int64_t globalX, int64_t globalY, int64_t globalZ) const
+{
+    const uint8_t blockId = getBlockWorldId(globalX, globalY, globalZ);
+    switch (blockId) {
+    case 0:  // Air
+    case 5:  // Air block
+    case 10: // Water
+    case 11: // Lava
+    case 25: // Flower
+    case 26: // Tall grass
+        return false;
+    default:
+        return true;
+    }
+}
+
+std::optional<int64_t> World::getHighestBlockY(
+    int64_t globalX, int64_t globalZ, int64_t minimumY, int64_t maximumY) const
+{
+    for (int64_t y = maximumY; y >= minimumY; --y) {
+        const uint8_t blockId = getBlockWorldId(globalX, y, globalZ);
+        if (blockId != 0 && blockId != 5) return y;
+    }
+    return std::nullopt;
 }
 
 void World::setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, uint8_t newBlockId)

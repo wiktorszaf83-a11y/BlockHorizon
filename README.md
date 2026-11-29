@@ -22,10 +22,11 @@ cmake --build build --config Debug
 ```
 
 Run `build/Debug/BlockHorizon.exe` from the directory where you want the
-`saves/world1` world data to be stored. Use WASD to move, hold and drag the
-right mouse button to look, Space/Shift to move vertically, and Escape to
-exit. The cursor stays visible and unconfined; the normal title bar includes
-the window controls, including minimize.
+`saves/world1` world data to be stored. Use WASD to walk, Space to jump, and
+Left Shift to sprint. Hold and drag the right mouse button to look; press F to
+toggle the free-fly debug camera and Escape to exit. The cursor stays visible
+and unconfined; the normal title bar includes the window controls, including
+minimize.
 
 ## World generation
 

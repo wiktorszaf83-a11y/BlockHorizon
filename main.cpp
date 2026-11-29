@@ -55,7 +55,7 @@ int main() {
         window.setMouseCursorVisible(true);
         enableMinimizeButton(window);
 
-        Player player(0.0f, 68.0f, 0.0f);
+        Player player(0.0f, 100.0f, 0.0f);
         constexpr int renderDistance = 8;
         constexpr int64_t worldSeed = 8236;
         World world;
@@ -64,6 +64,7 @@ int main() {
         renderer.initialize(window.getNativeHandle(), initialSize.x, initialSize.y);
         sf::Vector2i lastMousePosition = sf::Mouse::getPosition(window);
         bool rightMouseLook = false;
+        bool spawnInitialized = false;
 
         std::atomic<int64_t> sharedPlayerChunkX{ 0 };
         std::atomic<int64_t> sharedPlayerChunkZ{ 0 };
@@ -87,6 +88,7 @@ int main() {
                 }
                 if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
                     if (keyPressed->code == sf::Keyboard::Key::Escape) window.close();
+                    if (keyPressed->code == sf::Keyboard::Key::F) player.toggleFreeFly();
                 }
                 if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
                     if (mousePressed->button == sf::Mouse::Button::Right) {
@@ -104,7 +106,7 @@ int main() {
             const auto currentFrameTime = std::chrono::steady_clock::now();
             const float deltaTime = std::min(
                 std::chrono::duration<float>(currentFrameTime - previousFrameTime).count(),
-                0.1f);
+                0.05f);
             previousFrameTime = currentFrameTime;
 
             const sf::Vector2u size = window.getSize();
@@ -113,7 +115,23 @@ int main() {
                 player.camera.updateMouseLook(mousePosition, lastMousePosition);
                 lastMousePosition = mousePosition;
             }
-            player.camera.updateMovement(deltaTime);
+            if (!spawnInitialized) {
+                bool spawnColumnLoaded = true;
+                for (int64_t chunkY = -1; chunkY <= 6; ++chunkY) {
+                    if (!world.hasChunk(0, chunkY, 0)) {
+                        spawnColumnLoaded = false;
+                        break;
+                    }
+                }
+                if (spawnColumnLoaded) {
+                    const auto highestBlockY = world.getHighestBlockY(0, 0, -16, 111);
+                    if (highestBlockY.has_value()) {
+                        player.setPosition(0.0f, static_cast<float>(*highestBlockY) + 1.001f, 0.0f);
+                        spawnInitialized = true;
+                    }
+                }
+            }
+            if (spawnInitialized) player.update(world, deltaTime);
 
             const int64_t playerChunkX = player.getChunkX();
             const int64_t playerChunkZ = player.getChunkZ();
