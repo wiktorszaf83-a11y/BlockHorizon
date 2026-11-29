@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <set>
@@ -179,6 +180,7 @@ std::array<uint8_t, 7> glyphPattern(unsigned char character) {
     case ',': return { 0, 0, 0, 0, 12, 12, 8 };
     case ':': return { 0, 12, 12, 0, 12, 12, 0 };
     case '-': return { 0, 0, 0, 31, 0, 0, 0 };
+    case '+': return { 0, 4, 4, 31, 4, 4, 0 };
     case '_': return { 0, 0, 0, 0, 0, 0, 31 };
     case '/': return { 1, 2, 2, 4, 8, 8, 16 };
     case '\'': return { 4, 4, 8, 0, 0, 0, 0 };
@@ -232,6 +234,16 @@ bool hasInstanceExtension(const std::vector<VkExtensionProperties>& extensions, 
         return std::strcmp(extension.extensionName, requested) == 0;
     });
 }
+
+const char* physicalDeviceTypeName(VkPhysicalDeviceType type) {
+    switch (type) {
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "DISCRETE_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "VIRTUAL_GPU";
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU";
+    default: return "OTHER";
+    }
+}
 }
 
 struct VulkanRenderer::Impl {
@@ -239,6 +251,8 @@ struct VulkanRenderer::Impl {
     VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties selectedDeviceProperties{};
+    uint64_t selectedDeviceLocalMemoryMb = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue graphicsQueue = VK_NULL_HANDLE;
     VkQueue presentQueue = VK_NULL_HANDLE;
@@ -348,6 +362,8 @@ struct VulkanRenderer::Impl {
 
         const auto layers = availableLayers();
         const bool validationEnabled = hasLayer(layers, ValidationLayer);
+        std::cout << "Vulkan validation layer: "
+            << (validationEnabled ? "enabled" : "unavailable") << std::endl;
         const char* enabledLayer = ValidationLayer;
 
         VkApplicationInfo applicationInfo{};
@@ -449,21 +465,65 @@ struct VulkanRenderer::Impl {
 
         std::vector<VkPhysicalDevice> devices(count);
         checkVk(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "Reading Vulkan devices");
+        bool hardwareGpuAvailable = false;
         for (VkPhysicalDevice candidate : devices) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(candidate, &properties);
+            if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) hardwareGpuAvailable = true;
+        }
+
+        struct Candidate {
+            VkPhysicalDevice device = VK_NULL_HANDLE;
+            VkPhysicalDeviceProperties properties{};
+            uint64_t localMemoryMb = 0;
+            uint64_t score = 0;
+        };
+        std::optional<Candidate> bestCandidate;
+        for (VkPhysicalDevice candidate : devices) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(candidate, &properties);
+            VkPhysicalDeviceMemoryProperties memoryProperties{};
+            vkGetPhysicalDeviceMemoryProperties(candidate, &memoryProperties);
+            uint64_t localMemoryBytes = 0;
+            for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap) {
+                if ((memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                    localMemoryBytes += memoryProperties.memoryHeaps[heap].size;
+                }
+            }
+            const uint64_t localMemoryMb = localMemoryBytes / (1024u * 1024u);
+
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && hardwareGpuAvailable) continue;
             if (!findQueueFamilies(candidate).complete() || !supportsSwapchainExtension(candidate)) continue;
             const SwapchainSupport support = querySwapchainSupport(candidate);
             if (support.formats.empty() || support.presentModes.empty()) continue;
-
-            VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(candidate, &properties);
             if (properties.apiVersion < VK_API_VERSION_1_0) continue;
 
-            physicalDevice = candidate;
-            break;
+            uint64_t baseScore = 0;
+            switch (properties.deviceType) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: baseScore = 100000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: baseScore = 10000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: baseScore = 1000; break;
+            default: break;
+            }
+            const Candidate scored{
+                candidate,
+                properties,
+                localMemoryMb,
+                baseScore + localMemoryMb + properties.limits.maxImageDimension2D
+            };
+            if (!bestCandidate.has_value() || scored.score > bestCandidate->score) {
+                bestCandidate = scored;
+            }
         }
-        if (physicalDevice == VK_NULL_HANDLE) {
+        if (!bestCandidate.has_value()) {
             throw std::runtime_error("No Vulkan device supports graphics, presentation, and swapchains.");
         }
+        physicalDevice = bestCandidate->device;
+        selectedDeviceProperties = bestCandidate->properties;
+        selectedDeviceLocalMemoryMb = bestCandidate->localMemoryMb;
+        std::cout << "Selected Vulkan GPU: " << selectedDeviceProperties.deviceName
+            << " (" << physicalDeviceTypeName(selectedDeviceProperties.deviceType)
+            << ", " << selectedDeviceLocalMemoryMb << " MB device-local memory)" << std::endl;
 
         depthFormat = chooseDepthFormat();
     }
@@ -1116,6 +1176,7 @@ struct VulkanRenderer::Impl {
         multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
         multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo depthStencil{};
+        depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         depthStencil.depthTestEnable = VK_FALSE;
         depthStencil.depthWriteEnable = VK_FALSE;
         VkPipelineColorBlendAttachmentState blendAttachment{};

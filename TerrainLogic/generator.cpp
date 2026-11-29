@@ -12,7 +12,7 @@
 #include "world.hpp"
 
 namespace {
-constexpr int kChunksPerUpdate = 3;
+constexpr size_t kGenerationRequestsPerUpdate = 16;
 constexpr int kVillageCellSize = 128;
 
 uint64_t mix64(uint64_t value)
@@ -420,8 +420,15 @@ void addVillages(
     }
 }
 
-void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, int64_t seed)
+bool generateChunk(
+    Chunk& chunk,
+    int64_t chunkX,
+    int64_t chunkY,
+    int64_t chunkZ,
+    int64_t seed,
+    const std::shared_ptr<std::atomic_bool>& cancellation)
 {
+    if (cancellation == nullptr || cancellation->load()) return false;
     const int64_t minX = chunkX * 16;
     const int64_t minZ = chunkZ * 16;
 
@@ -447,6 +454,7 @@ void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
     }
 
     // Stage 2: carve rivers and caves before any surface material is placed.
+    if (cancellation->load()) return false;
     for (int x = 0; x < 16; ++x) {
         for (int z = 0; z < 16; ++z) {
             const int64_t worldX = minX + x;
@@ -484,6 +492,7 @@ void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
     }
 
     // Stage 3: finish the surface only after all carving is complete.
+    if (cancellation->load()) return false;
     for (int x = 0; x < 16; ++x) {
         for (int z = 0; z < 16; ++z) {
             const int64_t worldX = minX + x;
@@ -505,10 +514,12 @@ void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
     }
 
     // Stage 4: place deterministic structures and reserve their footprints.
+    if (cancellation->load()) return false;
     std::array<std::array<bool, 24>, 24> reservedTreeSites{};
     addVillages(chunk, chunkX, chunkY, chunkZ, seed, reservedTreeSites);
 
     // Stage 5: place dry-land foliage and trees after structures.
+    if (cancellation->load()) return false;
     for (int64_t x = minX - 4; x < minX + 20; ++x) {
         for (int64_t z = minZ - 4; z < minZ + 20; ++z) {
             const size_t reservedX = static_cast<size_t>(x - minX + 4);
@@ -537,6 +548,7 @@ void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
             addTree(chunk, chunkX, chunkY, chunkZ, seed, x, z, column);
         }
     }
+    return !cancellation->load();
 }
 }
 
@@ -601,17 +613,29 @@ void TerrainGenerator::generateFlatWorld(
     });
 
     constexpr std::array<int, 8> verticalPriority{ 3, 4, 2, 5, 1, 6, 0, -1 };
-    int generated = 0;
+    size_t requests = 0;
     for (const PendingColumn& column : columns) {
         for (int chunkY : verticalPriority) {
-            if (world->hasChunk(column.x, chunkY, column.z)) continue;
-            auto chunk = std::make_shared<Chunk>(column.x, chunkY, column.z);
-            if (!chunk->loadFromFile(chunkSaveDirectory)) {
-                generateChunk(*chunk, column.x, chunkY, column.z, seed);
-                chunk->saveToFile(chunkSaveDirectory);
+            if (world->requestChunkGeneration(
+                column.x,
+                chunkY,
+                column.z,
+                seed,
+                chunkSaveDirectory,
+                column.distanceSquared)) {
+                if (++requests >= kGenerationRequestsPerUpdate) return;
             }
-            world->setChunk(column.x, chunkY, column.z, std::move(chunk));
-            if (++generated >= kChunksPerUpdate) return;
         }
     }
+}
+
+bool TerrainGenerator::generateChunkData(
+    Chunk& chunk,
+    int64_t chunkX,
+    int64_t chunkY,
+    int64_t chunkZ,
+    int64_t seed,
+    const std::shared_ptr<std::atomic_bool>& cancellation)
+{
+    return generateChunk(chunk, chunkX, chunkY, chunkZ, seed, cancellation);
 }

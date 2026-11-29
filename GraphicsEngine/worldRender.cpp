@@ -57,7 +57,7 @@ void collectWorldMeshes(
     ranges.clear();
     stats = {};
     if (world == nullptr) return;
-    world->rethrowMeshWorkerError();
+    world->rethrowWorkerError();
     stats.totalChunks = world->getChunkCount();
 
     Frustum cameraFrustum;
@@ -98,7 +98,7 @@ void collectWorldMeshes(
         float viewDepth;
     };
     std::vector<VisibleChunk> visibleChunks;
-    constexpr size_t maxMeshRequestsPerFrame = 3;
+    constexpr size_t maxMeshRequestsPerFrame = 6;
     size_t meshRequestsThisFrame = 0;
 
     for (const HorizontalChunk& horizontal : horizontalChunks) {
@@ -120,9 +120,15 @@ void collectWorldMeshes(
                 const int64_t ringDistance = std::max(
                     std::llabs(chunkX - playerChunkX),
                     std::llabs(chunkZ - playerChunkZ));
-                const int targetLod = ringDistance <= 2 ? 0 : (ringDistance <= 5 ? 1 : 2);
+                const int highDetailRadius = std::max(2, renderDistance / 5);
+                const int mediumDetailRadius = std::max(
+                    highDetailRadius + 1, (renderDistance * 2) / 3);
+                const int targetLod = ringDistance <= highDetailRadius ? 0 :
+                    (ringDistance <= mediumDetailRadius ? 1 : 2);
+                chunk->cancelOtherMeshBuilds(targetLod);
                 if (meshRequestsThisFrame < maxMeshRequestsPerFrame) {
-                    if (world->requestMeshBuild(chunk, targetLod)) ++meshRequestsThisFrame;
+                    if (world->requestMeshBuild(
+                        chunk, targetLod, horizontal.distanceSquared)) ++meshRequestsThisFrame;
                 }
 
                 std::shared_ptr<const std::vector<Vertex>> mesh = chunk->getMesh(targetLod);

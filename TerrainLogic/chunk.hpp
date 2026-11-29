@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -25,8 +26,11 @@ class Chunk {
         mutable std::shared_mutex blocksMutex;
 
         std::array<std::shared_ptr<const std::vector<Vertex>>, 3> meshes{};
+        std::array<std::shared_ptr<const std::vector<Vertex>>, 3> pendingMeshes{};
         std::array<uint64_t, 3> meshRevisions{};
+        std::array<uint64_t, 3> pendingMeshRevisions{};
         std::array<bool, 3> meshBuildsInProgress{};
+        std::array<std::shared_ptr<std::atomic_bool>, 3> meshBuildTokens{};
         uint64_t revision = 1;
         mutable std::mutex meshMutex;
 
@@ -44,9 +48,15 @@ class Chunk {
 
         uint8_t getBlockId(uint8_t localx, uint8_t localy, uint8_t localz) const;
 
-        bool tryBeginMeshBuild(int lod);
-        void cancelMeshBuild(int lod);
-        void buildMesh(World* world, int lod);
+        std::shared_ptr<std::atomic_bool> tryBeginMeshBuild(int lod);
+        void cancelMeshBuild(int lod, const std::shared_ptr<std::atomic_bool>& token = {});
+        void cancelAllMeshBuilds();
+        void cancelOtherMeshBuilds(int targetLod);
+        bool buildMesh(
+            World* world,
+            int lod,
+            const std::shared_ptr<std::atomic_bool>& cancellationToken);
+        void commitMeshBuild(int lod);
 
         std::shared_ptr<const std::vector<Vertex>> getMesh(int lod) const;
 

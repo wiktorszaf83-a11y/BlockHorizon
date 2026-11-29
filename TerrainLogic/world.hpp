@@ -1,16 +1,21 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <queue>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <mutex>
+#include <vector>
 
 #include "chunk.hpp"
 
@@ -40,17 +45,55 @@ struct WorldSaveMetadata {
 };
 
 class World {
+    public:
+        enum class WorkerJobType { ChunkGeneration, ChunkLODMeshing, PhysicsStep, EntityUpdate };
+
     private:
         std::unordered_map<ChunkPos, std::shared_ptr<Chunk>, ChunkPosHash> chunks;
-        mutable std::mutex chunkMutex;
-        std::mutex meshJobsMutex;
-        std::condition_variable meshJobsReady;
-        std::deque<std::pair<std::shared_ptr<Chunk>, int>> meshJobs;
-        std::exception_ptr meshWorkerError;
-        bool stopMeshWorker = false;
-        std::thread meshWorker;
+        mutable std::shared_mutex chunkMutex;
 
-        void runMeshWorker();
+        struct WorkerTask {
+            WorkerJobType type;
+            int64_t distanceSquared;
+            uint64_t sequence;
+            std::shared_ptr<std::atomic_bool> cancellation;
+            std::function<void()> execute;
+        };
+        struct WorkerTaskPriority {
+            bool operator()(const WorkerTask& left, const WorkerTask& right) const {
+                if (left.distanceSquared != right.distanceSquared) {
+                    return left.distanceSquared > right.distanceSquared;
+                }
+                return left.sequence > right.sequence;
+            }
+        };
+        std::mutex workerJobsMutex;
+        std::condition_variable_any workerJobsReady;
+        std::priority_queue<WorkerTask, std::vector<WorkerTask>, WorkerTaskPriority> workerJobs;
+        std::vector<std::jthread> workers;
+        uint64_t nextWorkerSequence = 0;
+        bool stopWorkers = false;
+        std::exception_ptr workerError;
+
+        struct GeneratedChunk {
+            ChunkPos position;
+            std::shared_ptr<Chunk> chunk;
+            std::shared_ptr<std::atomic_bool> cancellation;
+            std::filesystem::path saveDirectory;
+            bool needsSave;
+        };
+        std::mutex generationMutex;
+        std::unordered_map<ChunkPos, std::shared_ptr<std::atomic_bool>, ChunkPosHash> generationTokens;
+        std::deque<GeneratedChunk> completedChunks;
+        std::mutex completedMeshesMutex;
+        std::deque<std::pair<std::shared_ptr<Chunk>, int>> completedMeshes;
+
+        void enqueueWorkerTask(
+            WorkerJobType type,
+            int64_t distanceSquared,
+            std::shared_ptr<std::atomic_bool> cancellation,
+            std::function<void()> execute);
+        void runWorker(std::stop_token stopToken);
 
     public:
         World();
@@ -65,8 +108,17 @@ class World {
             int radius,
             const std::filesystem::path& chunkSaveDirectory);
         size_t getChunkCount() const;
-        bool requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod);
-        void rethrowMeshWorkerError();
+        bool requestChunkGeneration(
+            int64_t chunkX,
+            int64_t chunkY,
+            int64_t chunkZ,
+            int64_t seed,
+            const std::filesystem::path& chunkSaveDirectory,
+            int64_t distanceSquared);
+        size_t commitCompletedChunks(size_t maximumPerFrame);
+        bool requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod, int64_t distanceSquared);
+        size_t drainCompletedMeshBuilds(size_t maximumPerFrame);
+        void rethrowWorkerError();
         void save(const std::filesystem::path& directory, const WorldSaveMetadata& metadata) const;
         static WorldSaveMetadata loadMetadata(const std::filesystem::path& directory);
 
@@ -76,5 +128,4 @@ class World {
             int64_t globalX, int64_t globalZ, int64_t minimumY, int64_t maximumY) const;
         void setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, uint8_t newBlockId);
         bool hasChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
-        void buildMesh(World* world);
 };

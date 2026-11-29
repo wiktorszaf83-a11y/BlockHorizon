@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "chunk.hpp"
+#include "generator.hpp"
 #include "world.hpp"
 
 namespace {
@@ -63,27 +64,52 @@ bool validMetadata(const WorldSaveMetadata& metadata)
 }
 }
 
-World::World() : meshWorker(&World::runMeshWorker, this) {}
+World::World()
+{
+    const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+    const unsigned int workerCount = std::max(1u, hardwareThreads > 2 ? hardwareThreads - 2 : 1u);
+    workers.reserve(workerCount);
+    for (unsigned int index = 0; index < workerCount; ++index) {
+        workers.emplace_back([this](std::stop_token stopToken) { runWorker(stopToken); });
+    }
+}
 
 World::~World()
 {
-    std::deque<std::pair<std::shared_ptr<Chunk>, int>> abandonedJobs;
+    std::vector<std::shared_ptr<Chunk>> activeChunks;
     {
-        std::lock_guard<std::mutex> lock(meshJobsMutex);
-        stopMeshWorker = true;
-        abandonedJobs.swap(meshJobs);
+        std::shared_lock<std::shared_mutex> lock(chunkMutex);
+        activeChunks.reserve(chunks.size());
+        for (const auto& entry : chunks) activeChunks.push_back(entry.second);
     }
-    for (const auto& job : abandonedJobs) job.first->cancelMeshBuild(job.second);
-    meshJobsReady.notify_all();
-    if (meshWorker.joinable()) meshWorker.join();
+    for (const std::shared_ptr<Chunk>& chunk : activeChunks) chunk->cancelAllMeshBuilds();
 
-    std::lock_guard<std::mutex> lock(chunkMutex);
+    {
+        std::lock_guard<std::mutex> lock(workerJobsMutex);
+        stopWorkers = true;
+        while (!workerJobs.empty()) {
+            if (workerJobs.top().cancellation != nullptr) workerJobs.top().cancellation->store(true);
+            workerJobs.pop();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(generationMutex);
+        for (auto& entry : generationTokens) entry.second->store(true);
+        generationTokens.clear();
+        completedChunks.clear();
+    }
+    workerJobsReady.notify_all();
+    for (std::jthread& worker : workers) worker.request_stop();
+    workers.clear();
+
+    std::unique_lock<std::shared_mutex> lock(chunkMutex);
+    for (auto& entry : chunks) entry.second->cancelAllMeshBuilds();
     chunks.clear();
 }
 
 std::shared_ptr<Chunk> World::getChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ)
 {
-    std::lock_guard<std::mutex> lock(chunkMutex);
+    std::unique_lock<std::shared_mutex> lock(chunkMutex);
     ChunkPos pos{chunkX, chunkY, chunkZ};
     auto it = chunks.find(pos);
     if (it != chunks.end())
@@ -98,7 +124,7 @@ std::shared_ptr<Chunk> World::getChunk(int64_t chunkX, int64_t chunkY, int64_t c
 
 std::shared_ptr<Chunk> World::getChunkShared(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const
 {
-    std::lock_guard<std::mutex> lock(chunkMutex);
+    std::shared_lock<std::shared_mutex> lock(chunkMutex);
     const auto it = chunks.find(ChunkPos{ chunkX, chunkY, chunkZ });
     return it == chunks.end() ? nullptr : it->second;
 }
@@ -107,7 +133,7 @@ void World::setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared
 {
     bool inserted = false;
     {
-        std::lock_guard<std::mutex> lock(chunkMutex);
+        std::unique_lock<std::shared_mutex> lock(chunkMutex);
         ChunkPos pos{ chunkX, chunkY, chunkZ };
         inserted = chunks.emplace(pos, std::move(newChunk)).second;
     }
@@ -129,7 +155,28 @@ void World::unloadChunksOutsideRadius(
     const int64_t radiusSquared = static_cast<int64_t>(radius) * radius;
     std::vector<std::shared_ptr<Chunk>> removedChunks;
     {
-        std::lock_guard<std::mutex> lock(chunkMutex);
+        std::lock_guard<std::mutex> lock(generationMutex);
+        for (auto it = generationTokens.begin(); it != generationTokens.end();) {
+            const int64_t dx = it->first.x - centerX;
+            const int64_t dz = it->first.z - centerZ;
+            if (dx * dx + dz * dz > radiusSquared) {
+                it->second->store(true);
+                it = generationTokens.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        completedChunks.erase(
+            std::remove_if(completedChunks.begin(), completedChunks.end(), [centerX, centerZ, radiusSquared](
+                const GeneratedChunk& generated) {
+                const int64_t dx = generated.position.x - centerX;
+                const int64_t dz = generated.position.z - centerZ;
+                return generated.cancellation->load() || dx * dx + dz * dz > radiusSquared;
+            }),
+            completedChunks.end());
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(chunkMutex);
         for (auto it = chunks.begin(); it != chunks.end();) {
             const int64_t dx = it->first.x - centerX;
             const int64_t dz = it->first.z - centerZ;
@@ -147,6 +194,7 @@ void World::unloadChunksOutsideRadius(
                     it->first.x + offset[0], it->first.y + offset[1], it->first.z + offset[2] });
                 if (neighbor != chunks.end()) neighbor->second->setDirty(true);
             }
+            it->second->cancelAllMeshBuilds();
             removedChunks.push_back(it->second);
             it = chunks.erase(it);
         }
@@ -156,37 +204,136 @@ void World::unloadChunksOutsideRadius(
 
 size_t World::getChunkCount() const
 {
-    std::lock_guard<std::mutex> lock(chunkMutex);
+    std::shared_lock<std::shared_mutex> lock(chunkMutex);
     return chunks.size();
 }
 
-bool World::requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod)
+void World::enqueueWorkerTask(
+    WorkerJobType type,
+    int64_t distanceSquared,
+    std::shared_ptr<std::atomic_bool> cancellation,
+    std::function<void()> execute)
 {
-    if (chunk == nullptr) return false;
-    if (!chunk->tryBeginMeshBuild(lod)) return false;
-    try {
-        {
-            std::lock_guard<std::mutex> lock(meshJobsMutex);
-            if (stopMeshWorker) {
-                chunk->cancelMeshBuild(lod);
-                return false;
-            }
-            meshJobs.emplace_back(chunk, lod);
+    {
+        std::lock_guard<std::mutex> lock(workerJobsMutex);
+        if (stopWorkers) {
+            if (cancellation != nullptr) cancellation->store(true);
+            return;
         }
-        meshJobsReady.notify_one();
-        return true;
-    } catch (...) {
-        chunk->cancelMeshBuild(lod);
-        throw;
+        workerJobs.push({ type, distanceSquared, nextWorkerSequence++, std::move(cancellation), std::move(execute) });
     }
+    workerJobsReady.notify_one();
 }
 
-void World::rethrowMeshWorkerError()
+bool World::requestChunkGeneration(
+    int64_t chunkX,
+    int64_t chunkY,
+    int64_t chunkZ,
+    int64_t seed,
+    const std::filesystem::path& chunkSaveDirectory,
+    int64_t distanceSquared)
+{
+    const ChunkPos position{ chunkX, chunkY, chunkZ };
+    if (hasChunk(chunkX, chunkY, chunkZ)) return false;
+    auto cancellation = std::make_shared<std::atomic_bool>(false);
+    {
+        std::lock_guard<std::mutex> lock(generationMutex);
+        if (generationTokens.find(position) != generationTokens.end()) return false;
+        generationTokens.emplace(position, cancellation);
+    }
+    try {
+        enqueueWorkerTask(WorkerJobType::ChunkGeneration, distanceSquared, cancellation,
+            [this, position, seed, chunkSaveDirectory, cancellation] {
+                if (cancellation->load()) return;
+                auto chunk = std::make_shared<Chunk>(position.x, position.y, position.z);
+                const bool needsSave = !chunk->loadFromFile(chunkSaveDirectory);
+                if (needsSave) {
+                    if (!TerrainGenerator::generateChunkData(
+                        *chunk, position.x, position.y, position.z, seed, cancellation)) return;
+                }
+                if (cancellation->load()) return;
+                std::lock_guard<std::mutex> lock(generationMutex);
+                const auto token = generationTokens.find(position);
+                if (token != generationTokens.end() && token->second == cancellation) {
+                    completedChunks.push_back({
+                        position, std::move(chunk), cancellation, chunkSaveDirectory, needsSave
+                    });
+                }
+            });
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(generationMutex);
+        generationTokens.erase(position);
+        throw;
+    }
+    return !cancellation->load();
+}
+
+size_t World::commitCompletedChunks(size_t maximumPerFrame)
+{
+    std::vector<GeneratedChunk> readyChunks;
+    {
+        std::lock_guard<std::mutex> lock(generationMutex);
+        while (!completedChunks.empty() && readyChunks.size() < maximumPerFrame) {
+            GeneratedChunk generated = std::move(completedChunks.front());
+            completedChunks.pop_front();
+            const auto token = generationTokens.find(generated.position);
+            if (generated.cancellation->load() || token == generationTokens.end() ||
+                token->second != generated.cancellation) {
+                continue;
+            }
+            generationTokens.erase(token);
+            readyChunks.push_back(std::move(generated));
+        }
+    }
+    for (GeneratedChunk& generated : readyChunks) {
+        if (!generated.cancellation->load()) {
+            if (generated.needsSave) generated.chunk->saveToFile(generated.saveDirectory);
+            setChunk(generated.position.x, generated.position.y, generated.position.z, std::move(generated.chunk));
+        }
+    }
+    return readyChunks.size();
+}
+
+bool World::requestMeshBuild(const std::shared_ptr<Chunk>& chunk, int lod, int64_t distanceSquared)
+{
+    if (chunk == nullptr) return false;
+    std::shared_ptr<std::atomic_bool> cancellation = chunk->tryBeginMeshBuild(lod);
+    if (cancellation == nullptr) return false;
+    try {
+        enqueueWorkerTask(WorkerJobType::ChunkLODMeshing, distanceSquared, cancellation,
+            [this, chunk, lod, cancellation] {
+                if (chunk->buildMesh(this, lod, cancellation)) {
+                    std::lock_guard<std::mutex> lock(completedMeshesMutex);
+                    completedMeshes.emplace_back(chunk, lod);
+                }
+            });
+    } catch (...) {
+        chunk->cancelMeshBuild(lod, cancellation);
+        throw;
+    }
+    return !cancellation->load();
+}
+
+size_t World::drainCompletedMeshBuilds(size_t maximumPerFrame)
+{
+    std::vector<std::pair<std::shared_ptr<Chunk>, int>> readyMeshes;
+    {
+        std::lock_guard<std::mutex> lock(completedMeshesMutex);
+        while (!completedMeshes.empty() && readyMeshes.size() < maximumPerFrame) {
+            readyMeshes.push_back(std::move(completedMeshes.front()));
+            completedMeshes.pop_front();
+        }
+    }
+    for (const auto& mesh : readyMeshes) mesh.first->commitMeshBuild(mesh.second);
+    return readyMeshes.size();
+}
+
+void World::rethrowWorkerError()
 {
     std::exception_ptr error;
     {
-        std::lock_guard<std::mutex> lock(meshJobsMutex);
-        error = std::exchange(meshWorkerError, nullptr);
+        std::lock_guard<std::mutex> lock(workerJobsMutex);
+        error = std::exchange(workerError, nullptr);
     }
     if (error != nullptr) std::rethrow_exception(error);
 }
@@ -198,7 +345,7 @@ void World::save(const std::filesystem::path& directory, const WorldSaveMetadata
 
     std::vector<std::pair<ChunkPos, std::shared_ptr<Chunk>>> snapshot;
     {
-        std::lock_guard<std::mutex> lock(chunkMutex);
+        std::shared_lock<std::shared_mutex> lock(chunkMutex);
         snapshot.reserve(chunks.size());
         for (const auto& entry : chunks) snapshot.push_back(entry);
     }
@@ -263,28 +410,26 @@ WorldSaveMetadata World::loadMetadata(const std::filesystem::path& directory)
     return metadata;
 }
 
-void World::runMeshWorker()
+void World::runWorker(std::stop_token stopToken)
 {
     for (;;) {
-        std::pair<std::shared_ptr<Chunk>, int> job;
+        WorkerTask task;
         {
-            std::unique_lock<std::mutex> lock(meshJobsMutex);
-            meshJobsReady.wait(lock, [this] {
-                return stopMeshWorker || !meshJobs.empty();
+            std::unique_lock<std::mutex> lock(workerJobsMutex);
+            workerJobsReady.wait(lock, stopToken, [this] {
+                return stopWorkers || !workerJobs.empty();
             });
-            if (meshJobs.empty()) {
-                if (stopMeshWorker) return;
-                continue;
-            }
-            job = meshJobs.front();
-            meshJobs.pop_front();
+            if (stopWorkers || stopToken.stop_requested()) return;
+            task = workerJobs.top();
+            workerJobs.pop();
         }
 
+        if (task.cancellation != nullptr && task.cancellation->load()) continue;
         try {
-            job.first->buildMesh(this, job.second);
+            task.execute();
         } catch (...) {
-            std::lock_guard<std::mutex> lock(meshJobsMutex);
-            if (meshWorkerError == nullptr) meshWorkerError = std::current_exception();
+            std::lock_guard<std::mutex> lock(workerJobsMutex);
+            if (workerError == nullptr) workerError = std::current_exception();
         }
     }
 }
@@ -356,7 +501,7 @@ void World::setBlockWorldId(int64_t globalX, int64_t globalY, int64_t globalZ, u
 
 bool World::hasChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const
 {
-    std::lock_guard<std::mutex> lock(chunkMutex);
+    std::shared_lock<std::shared_mutex> lock(chunkMutex);
     ChunkPos pos{chunkX, chunkY, chunkZ};
     return chunks.find(pos) != chunks.end();
 }

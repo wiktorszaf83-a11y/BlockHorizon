@@ -85,21 +85,54 @@ bool Chunk::getIsAllAir() const {
     return isAllAir;
 }
 
-bool Chunk::tryBeginMeshBuild(int lod) {
+std::shared_ptr<std::atomic_bool> Chunk::tryBeginMeshBuild(int lod) {
     if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
     std::lock_guard<std::mutex> lock(meshMutex);
     const size_t index = static_cast<size_t>(lod);
     if (meshBuildsInProgress[index] ||
+        pendingMeshes[index] != nullptr ||
         (meshes[index] != nullptr && meshRevisions[index] == revision)) {
-        return false;
+        return {};
     }
+    auto token = std::make_shared<std::atomic_bool>(false);
     meshBuildsInProgress[index] = true;
-    return true;
+    meshBuildTokens[index] = token;
+    return token;
 }
 
-void Chunk::cancelMeshBuild(int lod) {
+void Chunk::cancelMeshBuild(int lod, const std::shared_ptr<std::atomic_bool>& token) {
+    if (lod < 0 || lod >= 3) return;
     std::lock_guard<std::mutex> lock(meshMutex);
-    meshBuildsInProgress[static_cast<size_t>(lod)] = false;
+    const size_t index = static_cast<size_t>(lod);
+    if (token != nullptr) token->store(true);
+    if (token == nullptr || meshBuildTokens[index] == token) {
+        meshBuildsInProgress[index] = false;
+        meshBuildTokens[index].reset();
+    }
+}
+
+void Chunk::cancelAllMeshBuilds() {
+    std::lock_guard<std::mutex> lock(meshMutex);
+    for (size_t index = 0; index < meshBuildTokens.size(); ++index) {
+        if (meshBuildTokens[index] != nullptr) meshBuildTokens[index]->store(true);
+        meshBuildTokens[index].reset();
+        meshBuildsInProgress[index] = false;
+        pendingMeshes[index].reset();
+    }
+}
+
+void Chunk::cancelOtherMeshBuilds(int targetLod) {
+    if (targetLod < 0 || targetLod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    std::lock_guard<std::mutex> lock(meshMutex);
+    for (size_t index = 0; index < meshBuildTokens.size(); ++index) {
+        if (index == static_cast<size_t>(targetLod)) continue;
+        if (meshBuildTokens[index] != nullptr) {
+            meshBuildTokens[index]->store(true);
+            meshBuildTokens[index].reset();
+        }
+        meshBuildsInProgress[index] = false;
+        pendingMeshes[index].reset();
+    }
 }
 
 std::shared_ptr<const std::vector<Vertex>> Chunk::getMesh(int lod) const {
@@ -109,8 +142,25 @@ std::shared_ptr<const std::vector<Vertex>> Chunk::getMesh(int lod) const {
     return meshes[index];
 }
 
-void Chunk::buildMesh(World* world, int lod) {
+void Chunk::commitMeshBuild(int lod) {
     if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    std::lock_guard<std::mutex> lock(meshMutex);
+    const size_t index = static_cast<size_t>(lod);
+    if (pendingMeshes[index] == nullptr) return;
+    if (pendingMeshRevisions[index] == revision) {
+        meshes[index] = std::move(pendingMeshes[index]);
+        meshRevisions[index] = pendingMeshRevisions[index];
+    } else {
+        pendingMeshes[index].reset();
+    }
+}
+
+bool Chunk::buildMesh(
+    World* world,
+    int lod,
+    const std::shared_ptr<std::atomic_bool>& cancellationToken) {
+    if (lod < 0 || lod >= 3) throw std::out_of_range("Chunk LOD must be between 0 and 2.");
+    if (cancellationToken == nullptr || cancellationToken->load()) return false;
     uint64_t buildRevision = 0;
     {
         std::lock_guard<std::mutex> lock(meshMutex);
@@ -144,6 +194,10 @@ void Chunk::buildMesh(World* world, int lod) {
             };
 
             for (int x = 0; x < side; ++x) {
+                if (cancellationToken->load()) {
+                    cancelMeshBuild(lod, cancellationToken);
+                    return false;
+                }
                 for (int y = 0; y < side; ++y) {
                     for (int z = 0; z < side; ++z) {
                         uint8_t transparentBlock = 0;
@@ -228,6 +282,10 @@ void Chunk::buildMesh(World* world, int lod) {
             };
 
             for (int x = 0; x < side; ++x) {
+                if (cancellationToken->load()) {
+                    cancelMeshBuild(lod, cancellationToken);
+                    return false;
+                }
                 for (int y = 0; y < side; ++y) {
                     for (int z = 0; z < side; ++z) {
                         const uint8_t blockId = coarseBlocks[coarseIndex(x, y, z)];
@@ -307,11 +365,21 @@ void Chunk::buildMesh(World* world, int lod) {
 
         std::lock_guard<std::mutex> lock(meshMutex);
         const size_t index = static_cast<size_t>(lod);
-        meshes[index] = std::move(result);
-        meshRevisions[index] = buildRevision;
+        if (cancellationToken->load() || meshBuildTokens[index] != cancellationToken ||
+            buildRevision != revision) {
+            if (meshBuildTokens[index] == cancellationToken) {
+                meshBuildTokens[index].reset();
+                meshBuildsInProgress[index] = false;
+            }
+            return false;
+        }
+        pendingMeshes[index] = std::move(result);
+        pendingMeshRevisions[index] = buildRevision;
+        meshBuildTokens[index].reset();
         meshBuildsInProgress[index] = false;
+        return true;
     } catch (...) {
-        cancelMeshBuild(lod);
+        cancelMeshBuild(lod, cancellationToken);
         throw;
     }
 }

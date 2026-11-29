@@ -14,6 +14,7 @@
 #include <ctime>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -120,8 +121,11 @@ void enableMinimizeButton(sf::Window& window) {
     }
 }
 
-enum class GameState { MainMenu, PlaySubMenu, Playing, PauseMenu };
-enum class ButtonAction { Play, Exit, NewWorld, LoadWorld, Back, Resume, SaveAndExit, SavedWorld };
+enum class GameState { MainMenu, PlaySubMenu, Playing, PauseMenu, SettingsMenu };
+enum class ButtonAction {
+    Play, Exit, NewWorld, LoadWorld, Back, Resume, SaveAndExit, SavedWorld,
+    Settings, DecreaseRenderDistance, IncreaseRenderDistance
+};
 
 struct Rect {
     float x;
@@ -218,6 +222,7 @@ void buildMenu(
     const std::vector<SavedWorld>& savedWorlds,
     size_t& listOffset,
     const std::string& status,
+    int renderDistance,
     uint32_t width,
     uint32_t height,
     float mouseX,
@@ -244,6 +249,8 @@ void buildMenu(
         addButton(vertices, hitTargets, { centerX - 190.0f, 410.0f, 380.0f, 68.0f },
             "Graj", 2.5f, ButtonAction::Play, mouseX, mouseY);
         addButton(vertices, hitTargets, { centerX - 190.0f, 500.0f, 380.0f, 68.0f },
+            "Ustawienia", 2.2f, ButtonAction::Settings, mouseX, mouseY);
+        addButton(vertices, hitTargets, { centerX - 190.0f, 590.0f, 380.0f, 68.0f },
             "Wyjdz", 2.5f, ButtonAction::Exit, mouseX, mouseY);
     } else if (state == GameState::PlaySubMenu && !showingSavedWorlds) {
         centeredText(vertices, "Wybierz swiat", centerX, 145.0f, 3.5f, { 236, 201, 111, 255 });
@@ -278,6 +285,19 @@ void buildMenu(
             "Resume", 2.2f, ButtonAction::Resume, mouseX, mouseY);
         addButton(vertices, hitTargets, { centerX - 255.0f, 460.0f, 510.0f, 66.0f },
             "Save & Exit to Menu", 2.0f, ButtonAction::SaveAndExit, mouseX, mouseY);
+        addButton(vertices, hitTargets, { centerX - 255.0f, 550.0f, 510.0f, 66.0f },
+            "Ustawienia", 2.2f, ButtonAction::Settings, mouseX, mouseY);
+    } else if (state == GameState::SettingsMenu) {
+        centeredText(vertices, "Ustawienia", centerX, 170.0f, 4.0f, { 236, 201, 111, 255 });
+        centeredText(vertices, "Render Distance", centerX, 300.0f, 2.5f, { 173, 194, 193, 255 });
+        centeredText(vertices, std::to_string(renderDistance) + " chunks", centerX, 355.0f,
+            2.5f, { 241, 245, 233, 255 });
+        addButton(vertices, hitTargets, { centerX - 190.0f, 425.0f, 120.0f, 64.0f },
+            "-", 3.0f, ButtonAction::DecreaseRenderDistance, mouseX, mouseY);
+        addButton(vertices, hitTargets, { centerX + 70.0f, 425.0f, 120.0f, 64.0f },
+            "+", 3.0f, ButtonAction::IncreaseRenderDistance, mouseX, mouseY);
+        addButton(vertices, hitTargets, { centerX - 150.0f, 570.0f, 300.0f, 60.0f },
+            "Wstecz", 2.2f, ButtonAction::Back, mouseX, mouseY);
     }
 
     if (!status.empty()) {
@@ -332,10 +352,46 @@ std::vector<SavedWorld> discoverWorlds(const std::filesystem::path& saveRoot) {
     });
     return worlds;
 }
+
+int loadRenderDistance(const std::filesystem::path& settingsPath) {
+    constexpr int defaultRenderDistance = 10;
+    std::ifstream settings(settingsPath);
+    if (!settings) {
+        if (std::filesystem::exists(settingsPath)) {
+            throw std::runtime_error("Unable to read settings file: " + settingsPath.string());
+        }
+        return defaultRenderDistance;
+    }
+
+    std::string line;
+    while (std::getline(settings, line)) {
+        constexpr char key[] = "render_distance=";
+        if (line.rfind(key, 0) != 0) continue;
+        const std::string value = line.substr(sizeof(key) - 1);
+        size_t parsedLength = 0;
+        const int distance = std::stoi(value, &parsedLength);
+        if (parsedLength != value.size() || distance < 4 || distance > 24) {
+            throw std::runtime_error("Render distance in settings.cfg must be between 4 and 24.");
+        }
+        return distance;
+    }
+    return defaultRenderDistance;
+}
+
+void saveRenderDistance(const std::filesystem::path& settingsPath, int renderDistance) {
+    std::filesystem::create_directories(settingsPath.parent_path());
+    std::ofstream settings(settingsPath, std::ios::trunc);
+    if (!settings) throw std::runtime_error("Unable to write settings file: " + settingsPath.string());
+    settings << "render_distance=" << renderDistance << '\n';
+    if (!settings) throw std::runtime_error("Unable to finish settings file: " + settingsPath.string());
+}
 }
 
 int main() {
     try {
+        const std::filesystem::path settingsPath =
+            std::filesystem::current_path() / "BlockHorizon" / "settings.cfg";
+        int renderDistance = loadRenderDistance(settingsPath);
         sf::Window window(
             sf::VideoMode({ 1600, 900 }),
             "BlockHorizon",
@@ -344,16 +400,10 @@ int main() {
         enableMinimizeButton(window);
 
         Player player(0.0f, 100.0f, 0.0f);
-        constexpr int renderDistance = 8;
         WorldSaveMetadata activeMetadata;
         std::filesystem::path activeWorldDirectory;
         const std::filesystem::path saveRoot = std::filesystem::current_path() / "BlockHorizon" / "saves";
         std::unique_ptr<World> world;
-        std::jthread terrainWorker;
-        std::atomic<int64_t> sharedPlayerChunkX{ 0 };
-        std::atomic<int64_t> sharedPlayerChunkZ{ 0 };
-        std::mutex workerErrorMutex;
-        std::exception_ptr workerError;
         bool spawnInitialized = false;
         bool needsSurfaceSpawn = false;
         bool rightMouseLook = false;
@@ -362,25 +412,12 @@ int main() {
         std::vector<SavedWorld> savedWorlds;
         std::string statusMessage;
         GameState state = GameState::MainMenu;
+        GameState settingsReturnState = GameState::MainMenu;
 
         VulkanRenderer renderer;
         const sf::Vector2u initialSize = window.getSize();
         renderer.initialize(window.getNativeHandle(), initialSize.x, initialSize.y);
 
-        auto stopTerrainWorker = [&] {
-            if (terrainWorker.joinable()) {
-                terrainWorker.request_stop();
-                terrainWorker.join();
-            }
-        };
-        auto rethrowWorkerError = [&] {
-            std::exception_ptr pendingWorkerError;
-            {
-                std::lock_guard<std::mutex> lock(workerErrorMutex);
-                pendingWorkerError = std::exchange(workerError, nullptr);
-            }
-            if (pendingWorkerError != nullptr) std::rethrow_exception(pendingWorkerError);
-        };
         auto updateMetadata = [&] {
             activeMetadata.playerX = player.camera.x;
             activeMetadata.playerY = player.getFeetY();
@@ -391,8 +428,7 @@ int main() {
         };
         auto saveActiveWorld = [&] {
             if (world == nullptr) return;
-            stopTerrainWorker();
-            rethrowWorkerError();
+            world->rethrowWorkerError();
             updateMetadata();
             world->save(activeWorldDirectory, activeMetadata);
         };
@@ -400,7 +436,6 @@ int main() {
             if (!isNew && !std::filesystem::is_directory(directory / "chunks")) {
                 throw std::runtime_error("World save is missing its chunks directory: " + directory.string());
             }
-            stopTerrainWorker();
             activeMetadata = metadata;
             activeWorldDirectory = directory;
             world = std::make_unique<World>();
@@ -412,34 +447,7 @@ int main() {
                 metadata.cameraPitch);
             spawnInitialized = false;
             needsSurfaceSpawn = isNew;
-            sharedPlayerChunkX.store(player.getChunkX());
-            sharedPlayerChunkZ.store(player.getChunkZ());
             if (isNew) world->save(directory, activeMetadata);
-
-            World* activeWorld = world.get();
-            const std::filesystem::path chunksDirectory = directory / "chunks";
-            const int64_t worldSeed = metadata.seed;
-            {
-                std::lock_guard<std::mutex> lock(workerErrorMutex);
-                workerError = nullptr;
-            }
-            terrainWorker = std::jthread([&, activeWorld, chunksDirectory, worldSeed](std::stop_token stopToken) {
-                try {
-                    while (!stopToken.stop_requested()) {
-                        TerrainGenerator::generateFlatWorld(
-                            activeWorld,
-                            sharedPlayerChunkX.load(),
-                            sharedPlayerChunkZ.load(),
-                            renderDistance,
-                            worldSeed,
-                            chunksDirectory);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(workerErrorMutex);
-                    workerError = std::current_exception();
-                }
-            });
             state = GameState::Playing;
             showingSavedWorlds = false;
             statusMessage.clear();
@@ -450,10 +458,11 @@ int main() {
         std::vector<UiVertex> uiVertices;
         std::vector<ButtonHit> hitTargets;
         auto mousePosition = sf::Mouse::getPosition(window);
-        buildMenu(state, showingSavedWorlds, savedWorlds, savedWorldOffset, statusMessage,
+        buildMenu(state, showingSavedWorlds, savedWorlds, savedWorldOffset, statusMessage, renderDistance,
             size.x, size.y, static_cast<float>(mousePosition.x), static_cast<float>(mousePosition.y),
             uiVertices, hitTargets);
         auto previousFrameTime = std::chrono::steady_clock::now();
+        auto nextChunkStreamingUpdate = previousFrameTime;
 
         while (window.isOpen()) {
             bool stateChanged = false;
@@ -477,6 +486,9 @@ int main() {
                         } else if (state == GameState::PauseMenu) {
                             state = GameState::Playing;
                             stateChanged = true;
+                        } else if (state == GameState::SettingsMenu) {
+                            state = settingsReturnState;
+                            stateChanged = true;
                         }
                     }
                     if (keyPressed->code == sf::Keyboard::Key::F && state == GameState::Playing) {
@@ -488,7 +500,8 @@ int main() {
                         rightMouseLook = true;
                         mousePosition = mousePressed->position;
                     } else if ((state == GameState::MainMenu || state == GameState::PlaySubMenu ||
-                        state == GameState::PauseMenu) && mousePressed->button == sf::Mouse::Button::Left) {
+                        state == GameState::PauseMenu || state == GameState::SettingsMenu) &&
+                        mousePressed->button == sf::Mouse::Button::Left) {
                         for (const ButtonHit& hit : hitTargets) {
                             if (!hit.bounds.contains(
                                 static_cast<float>(mousePressed->position.x),
@@ -530,7 +543,9 @@ int main() {
                                     stateChanged = true;
                                     break;
                                 case ButtonAction::Back:
-                                    if (showingSavedWorlds) {
+                                    if (state == GameState::SettingsMenu) {
+                                        state = settingsReturnState;
+                                    } else if (showingSavedWorlds) {
                                         showingSavedWorlds = false;
                                     } else {
                                         state = GameState::MainMenu;
@@ -538,6 +553,34 @@ int main() {
                                     statusMessage.clear();
                                     stateChanged = true;
                                     break;
+                                case ButtonAction::Settings:
+                                    settingsReturnState = state;
+                                    state = GameState::SettingsMenu;
+                                    statusMessage.clear();
+                                    stateChanged = true;
+                                    break;
+                                case ButtonAction::DecreaseRenderDistance:
+                                case ButtonAction::IncreaseRenderDistance: {
+                                    const int adjustment =
+                                        hit.action == ButtonAction::DecreaseRenderDistance ? -1 : 1;
+                                    const int updatedDistance = std::clamp(renderDistance + adjustment, 4, 24);
+                                    if (updatedDistance != renderDistance) {
+                                        saveRenderDistance(settingsPath, updatedDistance);
+                                        renderDistance = updatedDistance;
+                                        if (world != nullptr) {
+                                            TerrainGenerator::generateFlatWorld(
+                                                world.get(),
+                                                player.getChunkX(),
+                                                player.getChunkZ(),
+                                                renderDistance,
+                                                activeMetadata.seed,
+                                                activeWorldDirectory / "chunks");
+                                        }
+                                        statusMessage.clear();
+                                    }
+                                    stateChanged = true;
+                                    break;
+                                }
                                 case ButtonAction::Resume:
                                     state = GameState::Playing;
                                     statusMessage.clear();
@@ -585,7 +628,7 @@ int main() {
             if (!window.isOpen()) break;
 
             if (state == GameState::Playing && world != nullptr) {
-                rethrowWorkerError();
+                world->rethrowWorkerError();
             }
 
             const auto currentFrameTime = std::chrono::steady_clock::now();
@@ -640,12 +683,26 @@ int main() {
                     }
                 }
                 if (spawnInitialized) player.update(*world, deltaTime);
-                sharedPlayerChunkX.store(player.getChunkX());
-                sharedPlayerChunkZ.store(player.getChunkZ());
+            }
+
+            if (state == GameState::Playing && world != nullptr) {
+                if (currentFrameTime >= nextChunkStreamingUpdate) {
+                    TerrainGenerator::generateFlatWorld(
+                        world.get(),
+                        player.getChunkX(),
+                        player.getChunkZ(),
+                        renderDistance,
+                        activeMetadata.seed,
+                        activeWorldDirectory / "chunks");
+                    nextChunkStreamingUpdate = currentFrameTime + std::chrono::milliseconds(50);
+                }
+                world->commitCompletedChunks(8);
+                world->drainCompletedMeshBuilds(6);
+                world->rethrowWorkerError();
             }
 
             mousePosition = sf::Mouse::getPosition(window);
-            buildMenu(state, showingSavedWorlds, savedWorlds, savedWorldOffset, statusMessage,
+            buildMenu(state, showingSavedWorlds, savedWorlds, savedWorldOffset, statusMessage, renderDistance,
                 size.x, size.y, static_cast<float>(mousePosition.x), static_cast<float>(mousePosition.y),
                 uiVertices, hitTargets);
             renderer.drawFrame(
@@ -663,8 +720,8 @@ int main() {
             (void)stateChanged;
         }
 
-        stopTerrainWorker();
         renderer.waitIdle();
+        world.reset();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "BlockHorizon failed: " << error.what() << '\n';
