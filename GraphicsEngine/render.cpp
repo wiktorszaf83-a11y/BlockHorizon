@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -105,8 +106,9 @@ static_assert(sizeof(UiPushConstants) == 8);
 struct PushConstants {
     float viewProjection[16];
     float chunkOffset[4];
+    float cameraWater[4];
 };
-static_assert(sizeof(PushConstants) <= 128);
+static_assert(sizeof(PushConstants) == 96);
 
 std::array<uint8_t, 7> glyphPattern(unsigned char character) {
     switch (character) {
@@ -994,7 +996,7 @@ struct VulkanRenderer::Impl {
         rasterizer.depthClampEnable = VK_FALSE;
         rasterizer.rasterizerDiscardEnable = VK_FALSE;
         rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-        rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
         rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rasterizer.depthBiasEnable = VK_FALSE;
         rasterizer.lineWidth = 1.0f;
@@ -1021,7 +1023,7 @@ struct VulkanRenderer::Impl {
         colorBlending.pAttachments = &colorBlendAttachment;
 
         VkPushConstantRange pushConstantRange{};
-        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         pushConstantRange.offset = 0;
         pushConstantRange.size = sizeof(PushConstants);
         VkPipelineLayoutCreateInfo layoutInfo{};
@@ -1502,6 +1504,8 @@ struct VulkanRenderer::Impl {
         FrameData& frame,
         uint32_t imageIndex,
         const Matrix4& viewProjection,
+        const Camera& camera,
+        bool cameraUnderwater,
         const std::vector<ChunkDrawRange>& ranges,
         const std::vector<UiVertex>& uiVertices) {
         checkVk(vkResetCommandBuffer(frame.commandBuffer, 0), "Resetting Vulkan command buffer");
@@ -1514,7 +1518,9 @@ struct VulkanRenderer::Impl {
         }
 
         std::array<VkClearValue, 2> clearValues{};
-        clearValues[0].color = { { 0.53f, 0.81f, 0.92f, 1.0f } };
+        clearValues[0].color = cameraUnderwater
+            ? VkClearColorValue{ { 0.025f, 0.14f, 0.26f, 1.0f } }
+            : VkClearColorValue{ { 0.53f, 0.81f, 0.92f, 1.0f } };
         clearValues[1].depthStencil = { 1.0f, 0 };
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1556,10 +1562,14 @@ struct VulkanRenderer::Impl {
                 constants.chunkOffset[1] = range.offsetY;
                 constants.chunkOffset[2] = range.offsetZ;
                 constants.chunkOffset[3] = 0.0f;
+                constants.cameraWater[0] = camera.x;
+                constants.cameraWater[1] = camera.y;
+                constants.cameraWater[2] = camera.z;
+                constants.cameraWater[3] = cameraUnderwater ? 1.0f : 0.0f;
                 vkCmdPushConstants(
                     frame.commandBuffer,
                     pipelineLayout,
-                    VK_SHADER_STAGE_VERTEX_BIT,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                     0,
                     sizeof(constants),
                     &constants);
@@ -1637,6 +1647,11 @@ struct VulkanRenderer::Impl {
         const float aspectRatio = static_cast<float>(swapchainExtent.width) /
             static_cast<float>(swapchainExtent.height);
         const Matrix4 viewProjection = camera.viewProjection(aspectRatio);
+        const bool cameraUnderwater = world != nullptr &&
+            world->getBlockWorldId(
+                static_cast<int64_t>(std::floor(camera.x)),
+                static_cast<int64_t>(std::floor(camera.y)),
+                static_cast<int64_t>(std::floor(camera.z))) == 10;
         std::vector<Vertex> vertices;
         std::vector<ChunkDrawRange> ranges;
         WorldRenderStats stats;
@@ -1685,7 +1700,7 @@ struct VulkanRenderer::Impl {
                 "Waiting for swapchain image fence");
         }
         imagesInFlight[imageIndex] = frame.inFlight;
-        recordCommandBuffer(frame, imageIndex, viewProjection, ranges, uiVertices);
+        recordCommandBuffer(frame, imageIndex, viewProjection, camera, cameraUnderwater, ranges, uiVertices);
 
         checkVk(vkResetFences(device, 1, &frame.inFlight), "Resetting frame fence");
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

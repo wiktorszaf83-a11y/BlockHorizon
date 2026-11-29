@@ -8,10 +8,10 @@
 #include <utility>
 
 #include "chunk.hpp"
+#include "terrainConstants.hpp"
 #include "world.hpp"
 
 namespace {
-constexpr int kSeaLevel = 60;
 constexpr int kChunksPerUpdate = 3;
 constexpr int kVillageCellSize = 128;
 
@@ -147,9 +147,9 @@ TerrainColumn getTerrainColumn(int64_t seed, int64_t x, int64_t z)
     const double riverWarpZ = fbm2(seed + 701, (x - 2500.0) * 0.0018, (z + 900.0) * 0.0018, 3) * 65.0;
     const double riverNoise = std::abs(fbm2(
         seed + 809, (x + riverWarpX) * 0.0024, (z + riverWarpZ) * 0.0024, 4));
-    const bool delta = height <= kSeaLevel + 9;
-    const bool river = riverNoise < (delta ? 0.075 : 0.034) && height > kSeaLevel - 5;
-    const int surface = river ? std::min(height, kSeaLevel - 3) : height;
+    const bool delta = height <= SEA_LEVEL + 9;
+    const bool river = riverNoise < (delta ? 0.075 : 0.034) && height > SEA_LEVEL - 5;
+    const int surface = river ? std::min(height, SEA_LEVEL - 3) : height;
     return { height, surface, river, delta && river, getBiome(seed, x, z) };
 }
 
@@ -158,6 +158,34 @@ int floorDiv(int value, int divisor)
     const int quotient = value / divisor;
     const int remainder = value % divisor;
     return remainder < 0 ? quotient - 1 : quotient;
+}
+
+uint8_t getSurfaceBlock(int64_t seed, int64_t x, int64_t z, const TerrainColumn& column)
+{
+    if (column.surface <= SEA_LEVEL + 1) {
+        const uint64_t material = coordinateHash(seed + 1409, x, 0, z);
+        return (column.river || column.delta) && (material & 3) == 0 ? 9 : 7;
+    }
+    return 2;
+}
+
+bool hasSteepNeighbor(int64_t seed, int64_t x, int64_t z, const TerrainColumn& column)
+{
+    return std::abs(getTerrainColumn(seed, x - 1, z).surface - column.surface) > 1 ||
+        std::abs(getTerrainColumn(seed, x + 1, z).surface - column.surface) > 1 ||
+        std::abs(getTerrainColumn(seed, x, z - 1).surface - column.surface) > 1 ||
+        std::abs(getTerrainColumn(seed, x, z + 1).surface - column.surface) > 1;
+}
+
+void reserveTreeSite(
+    std::array<std::array<bool, 24>, 24>& reservedTreeSites,
+    int64_t minX, int64_t minZ, int64_t x, int64_t z)
+{
+    const int64_t localX = x - minX + 4;
+    const int64_t localZ = z - minZ + 4;
+    if (localX >= 0 && localX < 24 && localZ >= 0 && localZ < 24) {
+        reservedTreeSites[static_cast<size_t>(localX)][static_cast<size_t>(localZ)] = true;
+    }
 }
 
 void setChunkWorldBlock(
@@ -190,7 +218,9 @@ void addTree(
     Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
     int64_t seed, int64_t x, int64_t z, const TerrainColumn& column)
 {
-    if (column.surface <= kSeaLevel + 1) return;
+    if (column.surface < SEA_LEVEL + 2 || column.river) return;
+    const uint8_t surfaceBlock = getSurfaceBlock(seed, x, z, column);
+    if (surfaceBlock != 1 && surfaceBlock != 2) return;
     const uint64_t choice = coordinateHash(seed + 997, x, 0, z) % 1000;
     int probability = 0;
     uint8_t log = 18;
@@ -211,6 +241,7 @@ void addTree(
         trunkHeight = 7;
     }
     if (choice >= static_cast<uint64_t>(probability)) return;
+    if (hasSteepNeighbor(seed, x, z, column)) return;
 
     const int ground = column.surface;
     for (int dy = 1; dy <= trunkHeight; ++dy) {
@@ -247,7 +278,9 @@ bool validVillageSite(int64_t seed, int64_t centerX, int64_t centerZ)
 {
     const Biome biome = getBiome(seed, centerX, centerZ);
     if (biome == Biome::SpruceForest) return false;
-    const int centerHeight = getTerrainColumn(seed, centerX, centerZ).height;
+    const TerrainColumn center = getTerrainColumn(seed, centerX, centerZ);
+    if (center.height < SEA_LEVEL + 2 || center.river) return false;
+    const int centerHeight = center.height;
     constexpr std::array<std::pair<int, int>, 8> samples{{
         { -24, -16 }, { 0, -24 }, { 24, -16 }, { -24, 16 },
         { 24, 16 }, { -16, 24 }, { 16, 24 }, { 0, 0 }
@@ -259,11 +292,18 @@ bool validVillageSite(int64_t seed, int64_t centerX, int64_t centerZ)
     return true;
 }
 
-void addHouse(
+int addHouse(
     Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ,
-    int64_t seed, int64_t centerX, int64_t centerZ)
+    int64_t seed, int64_t centerX, int64_t centerZ,
+    std::array<std::array<bool, 24>, 24>& reservedTreeSites,
+    int64_t minX, int64_t minZ)
 {
     constexpr int half = 4;
+    for (int dx = -half - 1; dx <= half + 1; ++dx) {
+        for (int dz = -half; dz <= half; ++dz) {
+            reserveTreeSite(reservedTreeSites, minX, minZ, centerX + dx, centerZ + dz);
+        }
+    }
     std::array<std::array<int, half * 2 + 1>, half * 2 + 1> groundHeights{};
     int baseY = 0;
     for (int dx = -half; dx <= half; ++dx) {
@@ -317,12 +357,15 @@ void addHouse(
             }
         }
     }
+    return baseY;
 }
 
-void addVillages(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, int64_t seed)
+void addVillages(
+    Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, int64_t seed,
+    std::array<std::array<bool, 24>, 24>& reservedTreeSites)
 {
-    const int minX = static_cast<int>(chunkX * 16);
-    const int minZ = static_cast<int>(chunkZ * 16);
+    const int64_t minX = chunkX * 16;
+    const int64_t minZ = chunkZ * 16;
     const int firstCellX = floorDiv(minX - 48, kVillageCellSize);
     const int lastCellX = floorDiv(minX + 63, kVillageCellSize);
     const int firstCellZ = floorDiv(minZ - 48, kVillageCellSize);
@@ -339,20 +382,38 @@ void addVillages(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, i
                 { -16, -12 }, { 16, -12 }, { 0, 20 }
             }};
             for (const auto& house : houses) {
-                addHouse(chunk, chunkX, chunkY, chunkZ, seed,
-                    centerX + house.first, centerZ + house.second);
+                const int64_t houseX = centerX + house.first;
+                const int64_t houseZ = centerZ + house.second;
+                const int houseBaseY = addHouse(chunk, chunkX, chunkY, chunkZ, seed,
+                    houseX, houseZ, reservedTreeSites, minX, minZ);
                 const int64_t doorX = centerX + house.first;
                 const int64_t doorZ = centerZ + house.second + 5;
-                const int64_t deltaX = doorX - centerX;
-                const int64_t deltaZ = doorZ - centerZ;
-                const int steps = static_cast<int>(std::abs(deltaX) + std::abs(deltaZ));
-                for (int step = 0; step <= steps; ++step) {
-                    const int64_t pathX = centerX + (step < std::abs(deltaX) ?
-                        (deltaX < 0 ? -step : step) : deltaX);
-                    const int64_t pathZ = centerZ + (step < std::abs(deltaX) ? 0 :
-                        (deltaZ < 0 ? -(step - std::abs(deltaX)) : step - std::abs(deltaX)));
-                    const int y = getTerrainColumn(seed, pathX, pathZ).height;
-                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, pathX, y, pathZ, 9);
+                for (int yOffset = 1; yOffset <= 2; ++yOffset) {
+                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ,
+                        doorX, houseBaseY + yOffset, doorZ, 0);
+                }
+                const int detourDirection = doorX < centerX ? -1 : 1;
+                const int64_t detourX = doorX + detourDirection * 6;
+                const std::array<std::pair<int64_t, int64_t>, 4> corners{{
+                    { centerX, centerZ }, { detourX, centerZ },
+                    { detourX, doorZ }, { doorX, doorZ }
+                }};
+                for (size_t corner = 1; corner < corners.size(); ++corner) {
+                    int64_t pathX = corners[corner - 1].first;
+                    int64_t pathZ = corners[corner - 1].second;
+                    while (pathX != corners[corner].first || pathZ != corners[corner].second) {
+                        if (pathX != corners[corner].first) {
+                            pathX += corners[corner].first > pathX ? 1 : -1;
+                        } else {
+                            pathZ += corners[corner].second > pathZ ? 1 : -1;
+                        }
+                        const TerrainColumn pathColumn = getTerrainColumn(seed, pathX, pathZ);
+                        const int y = pathColumn.surface < SEA_LEVEL ? SEA_LEVEL + 1 : pathColumn.surface;
+                        reserveTreeSite(reservedTreeSites, minX, minZ, pathX, pathZ);
+                        setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, pathX, y, pathZ, 9);
+                        setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, pathX, y + 1, pathZ, 0);
+                        setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, pathX, y + 2, pathZ, 0);
+                    }
                 }
             }
         }
@@ -361,85 +422,148 @@ void addVillages(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, i
 
 void generateChunk(Chunk& chunk, int64_t chunkX, int64_t chunkY, int64_t chunkZ, int64_t seed)
 {
+    const int64_t minX = chunkX * 16;
+    const int64_t minZ = chunkZ * 16;
+
+    // Stage 1: build the solid base terrain and place ores only in stone.
     for (int x = 0; x < 16; ++x) {
         for (int z = 0; z < 16; ++z) {
-            const int64_t worldX = chunkX * 16 + x;
-            const int64_t worldZ = chunkZ * 16 + z;
+            const int64_t worldX = minX + x;
+            const int64_t worldZ = minZ + z;
             const TerrainColumn column = getTerrainColumn(seed, worldX, worldZ);
-            const bool beach = column.height >= kSeaLevel - 3 && column.height <= kSeaLevel + 3;
             for (int localY = 0; localY < 16; ++localY) {
                 const int worldY = static_cast<int>(chunkY * 16 + localY);
-                uint8_t block = 0;
-                if (worldY <= column.surface) {
-                    if (worldY == column.surface) {
-                        block = (beach || column.river) ? 7 : 2;
-                        if (column.delta && column.river && (coordinateHash(seed + 1409, worldX, 0, worldZ) & 3) == 0) {
-                            block = 9;
-                        }
-                    } else if (worldY >= column.surface - 4 && !beach && !column.river) {
-                        block = 1;
-                    } else if (worldY >= column.surface - 2 && (beach || column.river)) {
-                        block = 7;
-                    } else {
-                        block = 3;
-                    }
-                } else if (worldY <= kSeaLevel && column.surface < kSeaLevel) {
-                    block = 10;
-                }
-
-                if (block == 1 || block == 3) {
-                    if (column.height > kSeaLevel + 4 && worldY > 4 && worldY < column.surface - 4) {
-                        const double tunnel = std::abs(fbm3(
-                            seed + 1601, worldX * 0.047, worldY * 0.061, worldZ * 0.047, 3));
-                        const double cheese = fbm3(
-                            seed + 1709, worldX * 0.021, worldY * 0.028, worldZ * 0.021, 3);
-                        if ((tunnel < 0.105 && std::abs(fbm3(
-                            seed + 1801, worldX * 0.052, worldY * 0.067, worldZ * 0.052, 2)) < 0.28) ||
-                            cheese > 0.68) {
-                            block = 0;
-                        }
-                    }
-                }
-                if (block == 3) {
-                    if (worldY >= 8 && worldY <= 76 &&
-                        fbm3(seed + 1901, worldX * 0.13, worldY * 0.13, worldZ * 0.13, 2) < -0.53) {
-                        block = 16;
-                    } else if (worldY >= 8 && worldY <= 52 &&
-                        fbm3(seed + 2003, worldX * 0.115, worldY * 0.115, worldZ * 0.115, 2) < -0.61) {
-                        block = 17;
-                    }
+                uint8_t block = worldY <= column.height ? 3 : 0;
+                if (block == 3 && worldY >= 8 && worldY <= 76 &&
+                    fbm3(seed + 1901, worldX * 0.13, worldY * 0.13, worldZ * 0.13, 2) < -0.53) {
+                    block = 16;
+                } else if (block == 3 && worldY >= 8 && worldY <= 52 &&
+                    fbm3(seed + 2003, worldX * 0.115, worldY * 0.115, worldZ * 0.115, 2) < -0.61) {
+                    block = 17;
                 }
                 chunk.setBlock(static_cast<uint8_t>(x), static_cast<uint8_t>(localY), static_cast<uint8_t>(z), block);
             }
         }
     }
 
-    const int64_t minX = chunkX * 16;
-    const int64_t minZ = chunkZ * 16;
+    // Stage 2: carve rivers and caves before any surface material is placed.
     for (int x = 0; x < 16; ++x) {
         for (int z = 0; z < 16; ++z) {
             const int64_t worldX = minX + x;
             const int64_t worldZ = minZ + z;
             const TerrainColumn column = getTerrainColumn(seed, worldX, worldZ);
-            if (column.biome != Biome::Meadow || column.surface <= kSeaLevel + 1 || column.river) continue;
-            const uint64_t accent = coordinateHash(seed + 1103, worldX, 0, worldZ) % 1000;
+            for (int localY = 0; localY < 16; ++localY) {
+                const int worldY = static_cast<int>(chunkY * 16 + localY);
+                const uint8_t block = chunk.getBlockId(
+                    static_cast<uint8_t>(x), static_cast<uint8_t>(localY), static_cast<uint8_t>(z));
+                if (column.river && worldY > column.surface && worldY <= column.height) {
+                    chunk.setBlock(static_cast<uint8_t>(x), static_cast<uint8_t>(localY),
+                        static_cast<uint8_t>(z), 0);
+                    continue;
+                }
+                if (block == 3 && worldY > 4 && worldY < column.surface - 4 &&
+                    (column.surface >= SEA_LEVEL || worldY <= SEA_LEVEL - 4)) {
+                    const double tunnel = std::abs(fbm3(
+                        seed + 1601, worldX * 0.047, worldY * 0.061, worldZ * 0.047, 3));
+                    const double cheese = fbm3(
+                        seed + 1709, worldX * 0.021, worldY * 0.028, worldZ * 0.021, 3);
+                    if ((tunnel < 0.105 && std::abs(fbm3(
+                        seed + 1801, worldX * 0.052, worldY * 0.067, worldZ * 0.052, 2)) < 0.28) ||
+                        cheese > 0.68) {
+                        chunk.setBlock(static_cast<uint8_t>(x), static_cast<uint8_t>(localY),
+                            static_cast<uint8_t>(z), 0);
+                    }
+                }
+            }
+            if (column.surface < SEA_LEVEL) {
+                for (int worldY = column.surface + 1; worldY <= SEA_LEVEL; ++worldY) {
+                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, worldY, worldZ, 10);
+                }
+            }
+        }
+    }
+
+    // Stage 3: finish the surface only after all carving is complete.
+    for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) {
+            const int64_t worldX = minX + x;
+            const int64_t worldZ = minZ + z;
+            const TerrainColumn column = getTerrainColumn(seed, worldX, worldZ);
+            const bool shoreline = column.surface <= SEA_LEVEL + 1;
+            const uint8_t topBlock = getSurfaceBlock(seed, worldX, worldZ, column);
+            for (int depth = 0; depth <= 4; ++depth) {
+                const int worldY = column.surface - depth;
+                if (depth == 0) {
+                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, worldY, worldZ, topBlock);
+                } else if (shoreline && depth <= 2) {
+                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, worldY, worldZ, topBlock);
+                } else if (!shoreline) {
+                    setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, worldY, worldZ, 1);
+                }
+            }
+        }
+    }
+
+    // Stage 4: place deterministic structures and reserve their footprints.
+    std::array<std::array<bool, 24>, 24> reservedTreeSites{};
+    addVillages(chunk, chunkX, chunkY, chunkZ, seed, reservedTreeSites);
+
+    // Stage 5: place dry-land foliage and trees after structures.
+    for (int64_t x = minX - 4; x < minX + 20; ++x) {
+        for (int64_t z = minZ - 4; z < minZ + 20; ++z) {
+            const size_t reservedX = static_cast<size_t>(x - minX + 4);
+            const size_t reservedZ = static_cast<size_t>(z - minZ + 4);
+            if (reservedTreeSites[reservedX][reservedZ]) continue;
+            const TerrainColumn column = getTerrainColumn(seed, x, z);
+            if (column.surface < SEA_LEVEL + 2 || column.river ||
+                column.biome != Biome::Meadow) continue;
+            const uint8_t surfaceBlock = getSurfaceBlock(seed, x, z, column);
+            if (surfaceBlock != 1 && surfaceBlock != 2) continue;
+            const uint64_t accent = coordinateHash(seed + 1103, x, 0, z) % 1000;
+            if (accent >= 28 || hasSteepNeighbor(seed, x, z, column)) continue;
             if (accent < 7) {
-                setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, column.surface + 1, worldZ, 25);
-            } else if (accent < 28) {
-                setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, worldX, column.surface + 1, worldZ, 26);
+                setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, x, column.surface + 1, z, 25);
+            } else {
+                setChunkWorldBlock(chunk, chunkX, chunkY, chunkZ, x, column.surface + 1, z, 26);
             }
         }
     }
     for (int64_t x = minX - 4; x < minX + 20; ++x) {
         for (int64_t z = minZ - 4; z < minZ + 20; ++z) {
+            const size_t reservedX = static_cast<size_t>(x - minX + 4);
+            const size_t reservedZ = static_cast<size_t>(z - minZ + 4);
+            if (reservedTreeSites[reservedX][reservedZ]) continue;
             const TerrainColumn column = getTerrainColumn(seed, x, z);
-            if (coordinateHash(seed + 997, x, 0, z) % 1000 < 115) {
-                addTree(chunk, chunkX, chunkY, chunkZ, seed, x, z, column);
+            addTree(chunk, chunkX, chunkY, chunkZ, seed, x, z, column);
+        }
+    }
+}
+}
+
+std::pair<int64_t, int64_t> TerrainGenerator::findSafeSpawnColumn(
+    int64_t seed, int64_t originX, int64_t originZ)
+{
+    for (int radius = 0; radius <= 2048; ++radius) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            for (int dz = -radius; dz <= radius; ++dz) {
+                if (std::max(std::abs(dx), std::abs(dz)) != radius) continue;
+                const int64_t x = originX + dx;
+                const int64_t z = originZ + dz;
+                const TerrainColumn column = getTerrainColumn(seed, x, z);
+                if (column.surface < SEA_LEVEL + 2 || column.river ||
+                    hasSteepNeighbor(seed, x, z, column)) continue;
+
+                int treeProbability = 0;
+                if (column.biome == Biome::OakForest) treeProbability = 115;
+                if (column.biome == Biome::BirchForest) treeProbability = 92;
+                if (column.biome == Biome::SpruceForest) treeProbability = 105;
+                if (coordinateHash(seed + 997, x, 0, z) % 1000 <
+                    static_cast<uint64_t>(treeProbability)) continue;
+                return { x, z };
             }
         }
     }
-    addVillages(chunk, chunkX, chunkY, chunkZ, seed);
-}
+    throw std::runtime_error("Unable to find a safe dry-land spawn column.");
 }
 
 void TerrainGenerator::generateFlatWorld(

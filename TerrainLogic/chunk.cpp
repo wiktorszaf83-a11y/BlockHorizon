@@ -9,6 +9,7 @@
 #include "chunk.hpp"
 #include "worldRender.hpp"
 #include "world.hpp"
+#include "terrainConstants.hpp"
 
 Chunk::Chunk(int64_t x, int64_t y, int64_t z) : chunkX(x), chunkY(y), chunkZ(z) {
     isAllAir = true;
@@ -130,6 +131,7 @@ void Chunk::buildMesh(World* world, int lod) {
             const int side = 16 / scale;
             const size_t cellCount = static_cast<size_t>(side * side * side);
             std::vector<uint8_t> coarseBlocks(cellCount, 0);
+            std::vector<bool> coarseSeaWater(cellCount, false);
             const auto coarseIndex = [side](int x, int y, int z) {
                 return static_cast<size_t>(x + z * side + y * side * side);
             };
@@ -152,6 +154,9 @@ void Chunk::buildMesh(World* world, int lod) {
                                         x * scale + dx,
                                         y * scale + dy,
                                         z * scale + dz);
+                                    if (id == 10 && chunkY * 16 + y * scale + dy == SEA_LEVEL) {
+                                        coarseSeaWater[coarseIndex(x, y, z)] = true;
+                                    }
                                     if (id == 0) continue;
                                     if (!isTransparent(id)) {
                                         coarseBlocks[coarseIndex(x, y, z)] = id;
@@ -183,6 +188,8 @@ void Chunk::buildMesh(World* world, int lod) {
             const auto boundaryVisible = [&faceVisible, scale](
                 uint8_t block, const std::shared_ptr<Chunk>& neighbor, int axis, int x, int y, int z, bool positive) {
                 if (neighbor == nullptr) return true;
+                bool visible = false;
+                bool adjacentWater = false;
                 for (int first = 0; first < scale; ++first) {
                     for (int second = 0; second < scale; ++second) {
                         uint8_t neighborBlock = 0;
@@ -202,10 +209,11 @@ void Chunk::buildMesh(World* world, int lod) {
                                 static_cast<uint8_t>(y * scale + first),
                                 static_cast<uint8_t>(z * scale + second));
                         }
-                        if (faceVisible(block, neighborBlock)) return true;
+                        adjacentWater = adjacentWater || neighborBlock == 10;
+                        visible = visible || faceVisible(block, neighborBlock);
                     }
                 }
-                return false;
+                return block == 10 && adjacentWater ? false : visible;
             };
             const auto addFace = [&result](
                 float x0, float y0, float z0,
@@ -230,8 +238,12 @@ void Chunk::buildMesh(World* world, int lod) {
                         const float gy = static_cast<float>(y * scale);
                         const float gz = static_cast<float>(z * scale);
                         const float endX = gx + static_cast<float>(scale);
-                        const float endY = gy + static_cast<float>(scale);
+                        float endY = gy + static_cast<float>(scale);
                         const float endZ = gz + static_cast<float>(scale);
+                        if (blockId == 10 && coarseSeaWater[coarseIndex(x, y, z)]) {
+                            const float seaSurface = static_cast<float>(SEA_LEVEL + 1 - chunkY * 16);
+                            endY = std::min(endY, seaSurface);
+                        }
 
                         const bool drawTop = y + 1 < side ?
                             faceVisible(blockId, coarseBlocks[coarseIndex(x, y + 1, z)]) :

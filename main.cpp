@@ -29,9 +29,72 @@
 #include "generator.hpp"
 #include "player.hpp"
 #include "render.hpp"
+#include "terrainConstants.hpp"
 #include "world.hpp"
 
 namespace {
+bool findSafeSurfaceSpawn(
+    World& world, int64_t originX, int64_t originZ,
+    int64_t& spawnX, int64_t& spawnY, int64_t& spawnZ)
+{
+    for (int radius = 0; radius <= 8; ++radius) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            for (int dz = -radius; dz <= radius; ++dz) {
+                if (std::max(std::abs(dx), std::abs(dz)) != radius) continue;
+                const int64_t x = originX + dx;
+                const int64_t z = originZ + dz;
+                const int64_t chunkX = x >> 4;
+                const int64_t chunkZ = z >> 4;
+                bool columnLoaded = true;
+                for (int64_t chunkY = -1; chunkY <= 6; ++chunkY) {
+                    if (!world.hasChunk(chunkX, chunkY, chunkZ)) {
+                        columnLoaded = false;
+                        break;
+                    }
+                }
+                if (!columnLoaded) continue;
+
+                for (int64_t y = 109; y > SEA_LEVEL; --y) {
+                    const uint8_t block = world.getBlockWorldId(x, y, z);
+                    if (block != 1 && block != 2 && block != 7 && block != 9) continue;
+                    if (world.isBlockSolidAt(x, y + 1, z) || world.isBlockSolidAt(x, y + 2, z)) continue;
+                    spawnX = x;
+                    spawnY = y;
+                    spawnZ = z;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool isSafeSavedSpawn(const World& world, float x, float feetY, float z)
+{
+    constexpr float epsilon = 0.0001f;
+    const int64_t groundY = static_cast<int64_t>(std::floor(feetY)) - 1;
+    if (groundY <= SEA_LEVEL) return false;
+
+    const int64_t minX = static_cast<int64_t>(std::floor(x - Player::Width * 0.5f + epsilon));
+    const int64_t maxX = static_cast<int64_t>(std::floor(x + Player::Width * 0.5f - epsilon));
+    const int64_t minZ = static_cast<int64_t>(std::floor(z - Player::Width * 0.5f + epsilon));
+    const int64_t maxZ = static_cast<int64_t>(std::floor(z + Player::Width * 0.5f - epsilon));
+    const int64_t minY = static_cast<int64_t>(std::floor(feetY + epsilon));
+    const int64_t maxY = static_cast<int64_t>(std::floor(feetY + Player::Height - epsilon));
+
+    for (int64_t blockX = minX; blockX <= maxX; ++blockX) {
+        for (int64_t blockZ = minZ; blockZ <= maxZ; ++blockZ) {
+            const uint8_t ground = world.getBlockWorldId(blockX, groundY, blockZ);
+            if (ground != 1 && ground != 2 && ground != 3 && ground != 4 &&
+                ground != 7 && ground != 9 && ground != 24) return false;
+            for (int64_t blockY = minY; blockY <= maxY; ++blockY) {
+                if (world.isBlockSolidAt(blockX, blockY, blockZ)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 void enableMinimizeButton(sf::Window& window) {
     const HWND handle = reinterpret_cast<HWND>(window.getNativeHandle());
     SetLastError(ERROR_SUCCESS);
@@ -343,7 +406,7 @@ int main() {
             world = std::make_unique<World>();
             player.setPose(
                 metadata.playerX,
-                metadata.playerY,
+                static_cast<float>(SEA_LEVEL + 40),
                 metadata.playerZ,
                 metadata.cameraYaw,
                 metadata.cameraPitch);
@@ -451,6 +514,10 @@ int main() {
                                     metadata.name = directory.filename().string();
                                     metadata.seed = randomWorldSeed();
                                     metadata.timestamp = timestampNow();
+                                    const auto spawnColumn = TerrainGenerator::findSafeSpawnColumn(
+                                        metadata.seed, 0, 0);
+                                    metadata.playerX = static_cast<float>(spawnColumn.first) + 0.5f;
+                                    metadata.playerZ = static_cast<float>(spawnColumn.second) + 0.5f;
                                     enterWorld(metadata, directory, true);
                                     stateChanged = true;
                                     break;
@@ -543,21 +610,33 @@ int main() {
                         }
                     }
                     if (spawnColumnLoaded) {
-                        if (needsSurfaceSpawn) {
-                            const auto highestBlockY = world->getHighestBlockY(
+                        if (needsSurfaceSpawn ||
+                            !isSafeSavedSpawn(*world, activeMetadata.playerX,
+                                activeMetadata.playerY, activeMetadata.playerZ)) {
+                            int64_t spawnX = 0;
+                            int64_t spawnY = 0;
+                            int64_t spawnZ = 0;
+                            if (findSafeSurfaceSpawn(
+                                *world,
                                 static_cast<int64_t>(std::floor(player.camera.x)),
                                 static_cast<int64_t>(std::floor(player.camera.z)),
-                                -16,
-                                111);
-                            if (highestBlockY.has_value()) {
+                                spawnX, spawnY, spawnZ)) {
                                 player.setPosition(
-                                    player.camera.x,
-                                    static_cast<float>(*highestBlockY) + 1.001f,
-                                    player.camera.z);
+                                    static_cast<float>(spawnX) + 0.5f,
+                                    static_cast<float>(spawnY) + 1.001f,
+                                    static_cast<float>(spawnZ) + 0.5f);
+                                needsSurfaceSpawn = false;
+                                spawnInitialized = true;
                             }
-                            needsSurfaceSpawn = false;
+                        } else {
+                            player.setPose(
+                                activeMetadata.playerX,
+                                activeMetadata.playerY,
+                                activeMetadata.playerZ,
+                                activeMetadata.cameraYaw,
+                                activeMetadata.cameraPitch);
+                            spawnInitialized = true;
                         }
-                        spawnInitialized = true;
                     }
                 }
                 if (spawnInitialized) player.update(*world, deltaTime);
