@@ -44,165 +44,200 @@ BlockColor getBlockColor(uint8_t blockId) {
 }
 
 void collectWorldMeshes(
+    WorldMeshCache& cache,
     World* world,
     int64_t playerChunkX,
     int64_t playerChunkZ,
-    float cameraY,
     int renderDistance,
     const Matrix4& viewProjection,
-    std::vector<Vertex>& vertices,
-    std::vector<uint32_t>& indices,
-    std::vector<ChunkDrawRange>& ranges,
     WorldRenderStats& stats,
     const std::unordered_map<ChunkPos, bool, ChunkPosHash>& occlusionResults) {
-    vertices.clear();
-    indices.clear();
-    ranges.clear();
+    cache.visibleRanges.clear();
+    cache.visibleSections.clear();
     stats = {};
-    if (world == nullptr) return;
+    if (world == nullptr) {
+        if (cache.world != nullptr) {
+            cache.sections.clear();
+            cache.scratchSections.clear();
+            cache.vertices.clear();
+            cache.indices.clear();
+            cache.lodSelections.clear();
+            cache.world = nullptr;
+            ++cache.geometryGeneration;
+        }
+        return;
+    }
     world->rethrowWorkerError();
-    stats.totalLoaded = world->getLoadedColumnCount();
+    if (cache.world != world) {
+        cache.sections.clear();
+        cache.scratchSections.clear();
+        cache.vertices.clear();
+        cache.indices.clear();
+        cache.lodSelections.clear();
+        cache.world = world;
+        ++cache.geometryGeneration;
+    }
 
     Frustum cameraFrustum;
     cameraFrustum.calculateFrustum(viewProjection);
 
-    struct HorizontalChunk {
-        int64_t x;
-        int64_t z;
-        int64_t distanceSquared;
-    };
-    std::vector<HorizontalChunk> horizontalChunks;
-    for (int64_t x = playerChunkX - renderDistance; x <= playerChunkX + renderDistance; ++x) {
-        for (int64_t z = playerChunkZ - renderDistance; z <= playerChunkZ + renderDistance; ++z) {
-            const int64_t dx = x - playerChunkX;
-            const int64_t dz = z - playerChunkZ;
-            const int64_t distanceSquared = dx * dx + dz * dz;
-            horizontalChunks.push_back({ x, z, distanceSquared });
-        }
-    }
-    std::sort(horizontalChunks.begin(), horizontalChunks.end(), [](const HorizontalChunk& left, const HorizontalChunk& right) {
-        if (left.distanceSquared != right.distanceSquared) return left.distanceSquared < right.distanceSquared;
-        if (left.x != right.x) return left.x < right.x;
-        return left.z < right.z;
-    });
-    std::vector<int> chunkYs{ -1, 0, 1, 2, 3, 4, 5, 6 };
-    std::sort(chunkYs.begin(), chunkYs.end(), [cameraY](int left, int right) {
-        return std::abs(static_cast<float>(left * 16 + 8) - cameraY) <
-            std::abs(static_cast<float>(right * 16 + 8) - cameraY);
-    });
+    world->getLoadedChunks(playerChunkX, playerChunkZ, renderDistance, cache.loadedChunks);
+    cache.sections.reserve(cache.loadedChunks.size());
+    cache.scratchSections.reserve(cache.loadedChunks.size());
+    cache.visibleSections.reserve(cache.loadedChunks.size());
+    cache.visibleRanges.reserve(cache.loadedChunks.size());
+    cache.scratchSections.clear();
 
-    struct VisibleChunk {
-        std::shared_ptr<const std::vector<Vertex>> mesh;
-        int64_t chunkX;
-        int64_t chunkY;
-        int64_t chunkZ;
-        float viewDepth;
-    };
-    std::vector<VisibleChunk> visibleChunks;
     constexpr size_t maxMeshRequestsPerFrame = 6;
     size_t meshRequestsThisFrame = 0;
-
-    for (const HorizontalChunk& horizontal : horizontalChunks) {
-        const int64_t chunkX = horizontal.x;
-        const int64_t chunkZ = horizontal.z;
-        for (int chunkY : chunkYs) {
-                const float offsetX = static_cast<float>(chunkX * 16);
-                const float offsetY = static_cast<float>(chunkY * 16);
-                const float offsetZ = static_cast<float>(chunkZ * 16);
-                std::shared_ptr<Chunk> chunk = world->getChunkShared(chunkX, chunkY, chunkZ);
-                if (chunk == nullptr || chunk->getIsAllAir()) continue;
-                const ChunkBounds bounds = chunk->getOccupiedBounds();
-                if (bounds.empty || !cameraFrustum.isAabbInFrustum(
-                    offsetX + bounds.minX, offsetY + bounds.minY, offsetZ + bounds.minZ,
-                    offsetX + bounds.maxX + 1.0f, offsetY + bounds.maxY + 1.0f,
-                    offsetZ + bounds.maxZ + 1.0f)) {
-                    continue;
-                }
-                ++stats.frustumSections;
-
-                const int64_t ringDistance = std::max(
-                    std::llabs(chunkX - playerChunkX),
-                    std::llabs(chunkZ - playerChunkZ));
-                const int highDetailRadius = std::max(2, renderDistance / 5);
-                const int mediumDetailRadius = std::max(
-                    highDetailRadius + 1, (renderDistance * 2) / 3);
-                const int targetLod = ringDistance <= highDetailRadius ? 0 :
-                    (ringDistance <= mediumDetailRadius ? 1 : 2);
-                chunk->cancelOtherMeshBuilds(targetLod);
-                if (meshRequestsThisFrame < maxMeshRequestsPerFrame) {
-                    if (world->requestMeshBuild(
-                        chunk, targetLod, horizontal.distanceSquared)) ++meshRequestsThisFrame;
-                }
-
-                std::shared_ptr<const std::vector<Vertex>> mesh = chunk->getMesh(targetLod);
-                if (mesh == nullptr) {
-                    constexpr int fallbackLods[3][2] = { { 1, 2 }, { 0, 2 }, { 1, 0 } };
-                    for (int fallback : fallbackLods[targetLod]) {
-                        mesh = chunk->getMesh(fallback);
-                        if (mesh != nullptr) break;
-                    }
-                }
-                if (mesh == nullptr || mesh->empty()) continue;
-                const ChunkPos chunkPosition{ chunkX, chunkY, chunkZ };
-                const auto occlusion = occlusionResults.find(chunkPosition);
-                if (occlusion != occlusionResults.end() && occlusion->second) continue;
-
-                const float centerX = offsetX + 8.0f;
-                const float centerY = offsetY + 8.0f;
-                const float centerZ = offsetZ + 8.0f;
-                const float viewDepth =
-                    viewProjection.at(3, 0) * centerX +
-                    viewProjection.at(3, 1) * centerY +
-                    viewProjection.at(3, 2) * centerZ +
-                    viewProjection.at(3, 3);
-                visibleChunks.push_back({
-                    std::move(mesh),
-                    chunkX,
-                    chunkY,
-                    chunkZ,
-                    viewDepth
-                });
+    for (const auto& loaded : cache.loadedChunks) {
+        const ChunkPos chunkPosition = loaded.first;
+        const std::shared_ptr<Chunk>& chunk = loaded.second;
+        if (chunk->getIsAllAir()) continue;
+        const ChunkBounds bounds = chunk->getOccupiedBounds();
+        if (bounds.empty) continue;
+        const float offsetX = static_cast<float>(chunkPosition.x * 16);
+        const float offsetY = static_cast<float>(chunkPosition.y * 16);
+        const float offsetZ = static_cast<float>(chunkPosition.z * 16);
+        const bool inFrustum = cameraFrustum.isAabbInFrustum(
+            offsetX + bounds.minX, offsetY + bounds.minY, offsetZ + bounds.minZ,
+            offsetX + bounds.maxX + 1.0f, offsetY + bounds.maxY + 1.0f,
+            offsetZ + bounds.maxZ + 1.0f);
+        const int64_t dx = chunkPosition.x - playerChunkX;
+        const int64_t dz = chunkPosition.z - playerChunkZ;
+        const int64_t distanceSquared = dx * dx + dz * dz;
+        const int64_t ringDistance = std::max(std::llabs(dx), std::llabs(dz));
+        const auto lodSelection = cache.lodSelections.find(chunkPosition);
+        int targetLod = ringDistance <= 3 ? 0 : (ringDistance <= 7 ? 1 : 2);
+        if (lodSelection != cache.lodSelections.end()) {
+            targetLod = lodSelection->second;
+            if (targetLod == 0 && ringDistance >= 5) targetLod = ringDistance >= 9 ? 2 : 1;
+            else if (targetLod == 1 && ringDistance <= 2) targetLod = 0;
+            else if (targetLod == 1 && ringDistance >= 9) targetLod = 2;
+            else if (targetLod == 2 && ringDistance <= 6) targetLod = ringDistance <= 2 ? 0 : 1;
         }
-    }
-
-    std::sort(visibleChunks.begin(), visibleChunks.end(), [](const VisibleChunk& left, const VisibleChunk& right) {
-        return left.viewDepth < right.viewDepth;
-    });
-
-    for (const VisibleChunk& visible : visibleChunks) {
-        const std::vector<Vertex>& mesh = *visible.mesh;
-        if (mesh.size() % 4 != 0) {
-            throw std::logic_error("Chunk mesh contains a partial quad.");
-        }
-        const size_t maxVertexCount = std::numeric_limits<uint32_t>::max();
-        const size_t indexCount = mesh.size() / 4 * 6;
-        if (mesh.size() > maxVertexCount || indexCount > maxVertexCount ||
-            vertices.size() > maxVertexCount - mesh.size() ||
-            indices.size() > maxVertexCount - indexCount) {
-            throw std::length_error("Visible world mesh exceeds Vulkan's vertex index range.");
+        cache.lodSelections[chunkPosition] = targetLod;
+        chunk->cancelOtherMeshBuilds(targetLod);
+        if (inFrustum && meshRequestsThisFrame < maxMeshRequestsPerFrame &&
+            world->requestMeshBuild(chunk, targetLod, distanceSquared)) {
+            ++meshRequestsThisFrame;
         }
 
-        ranges.push_back({
-            static_cast<uint32_t>(indices.size()),
-            static_cast<uint32_t>(indexCount),
-            static_cast<float>(visible.chunkX * 16),
-            static_cast<float>(visible.chunkY * 16),
-            static_cast<float>(visible.chunkZ * 16),
-            visible.chunkX,
-            visible.chunkY,
-            visible.chunkZ
+        std::shared_ptr<const std::vector<Vertex>> mesh = chunk->getMesh(targetLod);
+        int meshLod = targetLod;
+        if (mesh == nullptr) {
+            constexpr int fallbackLods[3][2] = { { 1, 2 }, { 0, 2 }, { 1, 0 } };
+            for (int fallback : fallbackLods[targetLod]) {
+                mesh = chunk->getMesh(fallback);
+                if (mesh != nullptr) {
+                    meshLod = fallback;
+                    break;
+                }
+            }
+        }
+        if (mesh == nullptr || mesh->empty()) continue;
+        const auto occlusion = occlusionResults.find(chunkPosition);
+        const bool isOccluded = occlusion != occlusionResults.end() && occlusion->second;
+        const float centerX = offsetX + 8.0f;
+        const float centerY = offsetY + 8.0f;
+        const float centerZ = offsetZ + 8.0f;
+        const float viewDepth =
+            viewProjection.at(3, 0) * centerX +
+            viewProjection.at(3, 1) * centerY +
+            viewProjection.at(3, 2) * centerZ +
+            viewProjection.at(3, 3);
+        cache.scratchSections.push_back({
+            chunkPosition,
+            std::move(mesh),
+            meshLod,
+            {},
+            viewDepth,
+            inFrustum,
+            isOccluded
         });
-        for (size_t face = 0; face < mesh.size(); face += 4) {
-            const uint32_t baseVertex = static_cast<uint32_t>(vertices.size());
-            vertices.insert(vertices.end(), mesh.begin() + face, mesh.begin() + face + 4);
-            indices.insert(indices.end(), {
-                baseVertex, baseVertex + 1, baseVertex + 2,
-                baseVertex + 2, baseVertex + 3, baseVertex
-            });
-        }
     }
 
-    stats.drawnSections = ranges.size();
-    stats.drawCalls = ranges.size();
-    stats.renderedVertices = vertices.size();
+    const auto sameGeometry = [](const CachedChunkMesh& left, const CachedChunkMesh& right) {
+        return left.position == right.position && left.mesh == right.mesh && left.lod == right.lod;
+    };
+    const bool geometryChanged = cache.sections.size() != cache.scratchSections.size() ||
+        !std::equal(
+            cache.sections.begin(),
+            cache.sections.end(),
+            cache.scratchSections.begin(),
+            cache.scratchSections.end(),
+            sameGeometry);
+    if (geometryChanged) {
+        cache.sections.swap(cache.scratchSections);
+        cache.vertices.clear();
+        cache.indices.clear();
+        size_t totalVertices = 0;
+        size_t totalIndices = 0;
+        for (const CachedChunkMesh& section : cache.sections) {
+            const size_t vertexCount = section.mesh->size();
+            if (vertexCount % 4 != 0) {
+                throw std::logic_error("Chunk mesh contains a partial quad.");
+            }
+            const size_t indexCount = vertexCount / 4 * 6;
+            const size_t maxVertexCount = std::numeric_limits<uint32_t>::max();
+            if (vertexCount > maxVertexCount - totalVertices ||
+                indexCount > maxVertexCount - totalIndices) {
+                throw std::length_error("Visible world mesh exceeds Vulkan's vertex index range.");
+            }
+            totalVertices += vertexCount;
+            totalIndices += indexCount;
+        }
+        cache.vertices.reserve(totalVertices);
+        cache.indices.reserve(totalIndices);
+        for (CachedChunkMesh& section : cache.sections) {
+            const std::vector<Vertex>& mesh = *section.mesh;
+            const size_t indexCount = mesh.size() / 4 * 6;
+            section.drawRange = {
+                static_cast<uint32_t>(cache.indices.size()),
+                static_cast<uint32_t>(indexCount),
+                static_cast<float>(section.position.x * 16),
+                static_cast<float>(section.position.y * 16),
+                static_cast<float>(section.position.z * 16),
+                section.position.x,
+                section.position.y,
+                section.position.z,
+                section.lod
+            };
+            const uint32_t firstVertex = static_cast<uint32_t>(cache.vertices.size());
+            cache.vertices.insert(cache.vertices.end(), mesh.begin(), mesh.end());
+            for (size_t face = 0; face < mesh.size(); face += 4) {
+                const uint32_t baseVertex = firstVertex + static_cast<uint32_t>(face);
+                cache.indices.insert(cache.indices.end(), {
+                    baseVertex, baseVertex + 1, baseVertex + 2,
+                    baseVertex + 2, baseVertex + 3, baseVertex
+                });
+            }
+        }
+        ++cache.geometryGeneration;
+    } else {
+        for (size_t index = 0; index < cache.sections.size(); ++index) {
+            cache.sections[index].viewDepth = cache.scratchSections[index].viewDepth;
+            cache.sections[index].inFrustum = cache.scratchSections[index].inFrustum;
+            cache.sections[index].occluded = cache.scratchSections[index].occluded;
+        }
+        cache.scratchSections.clear();
+    }
+
+    for (const CachedChunkMesh& section : cache.sections) {
+        if (!section.inFrustum) continue;
+        ++stats.frustumSections;
+        if (section.occluded) continue;
+        cache.visibleSections.emplace_back(section.drawRange, section.viewDepth);
+        stats.renderedVertices += section.mesh->size();
+        if (section.lod == 0) ++stats.lod0Sections;
+        else if (section.lod == 1) ++stats.lod1Sections;
+        else ++stats.lod2Sections;
+    }
+
+    std::sort(cache.visibleSections.begin(), cache.visibleSections.end(), [](const auto& left, const auto& right) {
+        return left.second < right.second;
+    });
+    for (const auto& visible : cache.visibleSections) cache.visibleRanges.push_back(visible.first);
+    stats.drawnSections = cache.visibleRanges.size();
+    stats.drawCalls = cache.visibleRanges.size();
 }

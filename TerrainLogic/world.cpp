@@ -155,6 +155,29 @@ std::shared_ptr<Chunk> World::getChunkShared(int64_t chunkX, int64_t chunkY, int
     return it == chunks.end() ? nullptr : it->second;
 }
 
+void World::getLoadedChunks(
+   int64_t centerX,
+   int64_t centerZ,
+   int radius,
+   std::vector<std::pair<ChunkPos, std::shared_ptr<Chunk>>>& result) const
+{
+   result.clear();
+   const int64_t horizontalRadius = std::max(0, radius);
+   {
+       std::shared_lock<std::shared_mutex> lock(chunkMutex);
+       result.reserve(chunks.size());
+       for (const auto& entry : chunks) {
+           const int64_t dx = entry.first.x - centerX;
+           const int64_t dz = entry.first.z - centerZ;
+           if (entry.first.y < -1 || entry.first.y > 6 ||
+               std::llabs(dx) > horizontalRadius || std::llabs(dz) > horizontalRadius) {
+               continue;
+           }
+           result.push_back(entry);
+       }
+   }
+}
+
 void World::setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared_ptr<Chunk> newChunk)
 {
     bool inserted = false;

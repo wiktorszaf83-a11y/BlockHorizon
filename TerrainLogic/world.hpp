@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "chunk.hpp"
@@ -103,6 +104,11 @@ class World {
 
         std::shared_ptr<Chunk> getChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ);
         std::shared_ptr<Chunk> getChunkShared(int64_t chunkX, int64_t chunkY, int64_t chunkZ) const;
+        void getLoadedChunks(
+            int64_t centerX,
+            int64_t centerZ,
+            int radius,
+            std::vector<std::pair<ChunkPos, std::shared_ptr<Chunk>>>& result) const;
         void setChunk(int64_t chunkX, int64_t chunkY, int64_t chunkZ, std::shared_ptr<Chunk> newChunk);
         void unloadChunksOutsideRadius(
             int64_t centerX,

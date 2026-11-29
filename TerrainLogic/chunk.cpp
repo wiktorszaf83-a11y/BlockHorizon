@@ -264,6 +264,29 @@ bool Chunk::buildMesh(
                 }
             }
 
+            if (lod >= 1) {
+                for (int x = 0; x < side; ++x) {
+                    for (int z = 0; z < side; ++z) {
+                        int surfaceY = -1;
+                        uint8_t surfaceBlock = 0;
+                        for (int y = side - 1; y >= 0; --y) {
+                            const uint8_t id = coarseBlocks[coarseIndex(x, y, z)];
+                            if (id == 0 || id == 5 || id == 6 || id == 13 ||
+                                id == 19 || id == 21 || id == 23 || id == 25 || id == 26) {
+                                continue;
+                            }
+                            surfaceY = y;
+                            surfaceBlock = id;
+                            break;
+                        }
+                        for (int y = 0; y < surfaceY; ++y) {
+                            uint8_t& block = coarseBlocks[coarseIndex(x, y, z)];
+                            if (block == 0) block = surfaceBlock;
+                        }
+                    }
+                }
+            }
+
             auto neighborYP = world->getChunkShared(chunkX, chunkY + 1, chunkZ);
             auto neighborYM = world->getChunkShared(chunkX, chunkY - 1, chunkZ);
             auto neighborZP = world->getChunkShared(chunkX, chunkY, chunkZ + 1);

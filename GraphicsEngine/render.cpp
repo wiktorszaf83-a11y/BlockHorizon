@@ -100,7 +100,9 @@ struct FrameData {
     VkDeviceSize uiVertexCapacity = 0;
     VkQueryPool occlusionQueries = VK_NULL_HANDLE;
     uint32_t queryCapacity = 0;
+    std::vector<std::array<uint64_t, 2>> queryResults;
     std::vector<ChunkPos> queriedChunks;
+    uint64_t meshGeneration = 0;
 };
 
 struct UiPushConstants {
@@ -285,9 +287,7 @@ struct VulkanRenderer::Impl {
     std::vector<VkFramebuffer> framebuffers;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<FrameData, FramesInFlight> frames{};
-    std::vector<Vertex> worldVertices;
-    std::vector<uint32_t> worldIndices;
-    std::vector<ChunkDrawRange> chunkDrawRanges;
+    WorldMeshCache worldMeshCache;
     std::vector<VkFence> imagesInFlight;
     uint32_t currentFrame = 0;
     uint32_t requestedWidth = 0;
@@ -1448,31 +1448,33 @@ struct VulkanRenderer::Impl {
         checkVk(vkCreateQueryPool(device, &queryPoolInfo, nullptr, &frame.occlusionQueries),
             "Creating chunk occlusion-query pool");
         frame.queryCapacity = queryCount;
+        frame.queryResults.resize(queryCount);
+        frame.queriedChunks.reserve(queryCount);
     }
 
     void consumeOcclusionQueries(FrameData& frame) {
         if (frame.queriedChunks.empty()) return;
-        std::vector<std::array<uint64_t, 2>> queryResults(frame.queriedChunks.size());
+        frame.queryResults.resize(frame.queriedChunks.size());
         const VkResult result = vkGetQueryPoolResults(
             device,
             frame.occlusionQueries,
             0,
-            static_cast<uint32_t>(queryResults.size()),
-            queryResults.size() * sizeof(queryResults.front()),
-            queryResults.data(),
-            sizeof(queryResults.front()),
+            static_cast<uint32_t>(frame.queryResults.size()),
+            frame.queryResults.size() * sizeof(frame.queryResults.front()),
+            frame.queryResults.data(),
+            sizeof(frame.queryResults.front()),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         if (result == VK_NOT_READY) return;
         checkVk(result, "Reading chunk occlusion-query results");
-        for (size_t index = 0; index < queryResults.size(); ++index) {
-            if (queryResults[index][1] == 0) continue;
-            occlusionResults[frame.queriedChunks[index]] = queryResults[index][0] == 0;
+        for (size_t index = 0; index < frame.queryResults.size(); ++index) {
+            if (frame.queryResults[index][1] == 0) continue;
+            occlusionResults[frame.queriedChunks[index]] = frame.queryResults[index][0] == 0;
         }
     }
 
     void updateCameraOcclusionState(const Camera& camera) {
-        constexpr float positionInvalidationThreshold = 2.0f;
-        constexpr float angleInvalidationThreshold = 5.0f;
+        constexpr float positionInvalidationThreshold = 16.0f;
+        constexpr float angleInvalidationThreshold = 45.0f;
         const bool moved = !hasLastCamera ||
             std::abs(camera.x - lastCameraX) > positionInvalidationThreshold ||
             std::abs(camera.y - lastCameraY) > positionInvalidationThreshold ||
@@ -1491,24 +1493,35 @@ struct VulkanRenderer::Impl {
         }
     }
 
-    void updateWindowTitle(const WorldRenderStats& stats, float frameTimeMs) {
+    void updateWindowTitle(
+        const WorldRenderStats& stats,
+        World* world,
+        float frameTimeMs,
+        float cpuDrawMs,
+        float collectMs) {
         ++fpsWindowFrames;
         const auto now = std::chrono::steady_clock::now();
         const std::chrono::duration<float> elapsed = now - fpsWindowStart;
         if (elapsed.count() < 1.0f) return;
 
         const uint32_t fps = static_cast<uint32_t>(std::lround(fpsWindowFrames / elapsed.count()));
+        const size_t loadedColumns = world == nullptr ? 0 : world->getLoadedColumnCount();
         char title[512]{};
         std::snprintf(
             title,
             sizeof(title),
-            "BlockHorizon | GPU %s | FPS %u | Frame Time %.2f ms | Drawn Sections %zu / Frustum Sections %zu / Total Loaded %zu | Draw Calls %zu | Rendered Vertices %zu",
+            "BlockHorizon | GPU %s | FPS %u | Frame Time %.2f ms | CPU Draw %.2f ms (Collect %.2f ms) | Drawn/Frustum/Loaded %zu/%zu/%zu | LOD0/1/2 %zu/%zu/%zu | Draw Calls %zu | Verts %zu",
             selectedDeviceProperties.deviceName,
             fps,
             frameTimeMs,
+            cpuDrawMs,
+            collectMs,
             stats.drawnSections,
             stats.frustumSections,
-            stats.totalLoaded,
+            loadedColumns,
+            stats.lod0Sections,
+            stats.lod1Sections,
+            stats.lod2Sections,
             stats.drawCalls,
             stats.renderedVertices);
         SetWindowTextA(window, title);
@@ -1763,36 +1776,35 @@ struct VulkanRenderer::Impl {
                 static_cast<int64_t>(std::floor(camera.y)),
                 static_cast<int64_t>(std::floor(camera.z))) == 10;
         WorldRenderStats stats;
-        if (world == nullptr) {
-            worldVertices.clear();
-            worldIndices.clear();
-            chunkDrawRanges.clear();
-        }
-        if (world != nullptr) {
-            collectWorldMeshes(
-                world,
-                playerChunkX,
-                playerChunkZ,
-                camera.y,
-                renderDistance,
-                viewProjection,
-                worldVertices,
-                worldIndices,
-                chunkDrawRanges,
-                stats,
-                occlusionResults);
-            updateWindowTitle(stats, frameTimeMs);
-        }
+        const auto collectStart = std::chrono::steady_clock::now();
+        collectWorldMeshes(
+            worldMeshCache,
+            world,
+            playerChunkX,
+            playerChunkZ,
+            renderDistance,
+            viewProjection,
+            stats,
+            occlusionResults);
+        const float collectMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - collectStart).count();
 
-        if (!worldVertices.empty()) {
-            const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(worldVertices.size() * sizeof(Vertex));
-            ensureVertexBuffer(frame, vertexDataSize);
-            std::memcpy(frame.mappedVertices, worldVertices.data(), static_cast<size_t>(vertexDataSize));
-        }
-        if (!worldIndices.empty()) {
-            const VkDeviceSize indexDataSize = static_cast<VkDeviceSize>(worldIndices.size() * sizeof(uint32_t));
-            ensureIndexBuffer(frame, indexDataSize);
-            std::memcpy(frame.mappedIndices, worldIndices.data(), static_cast<size_t>(indexDataSize));
+        if (frame.meshGeneration != worldMeshCache.geometryGeneration) {
+            if (!worldMeshCache.vertices.empty()) {
+                const VkDeviceSize vertexDataSize = static_cast<VkDeviceSize>(
+                    worldMeshCache.vertices.size() * sizeof(Vertex));
+                ensureVertexBuffer(frame, vertexDataSize);
+                std::memcpy(frame.mappedVertices, worldMeshCache.vertices.data(),
+                    static_cast<size_t>(vertexDataSize));
+            }
+            if (!worldMeshCache.indices.empty()) {
+                const VkDeviceSize indexDataSize = static_cast<VkDeviceSize>(
+                    worldMeshCache.indices.size() * sizeof(uint32_t));
+                ensureIndexBuffer(frame, indexDataSize);
+                std::memcpy(frame.mappedIndices, worldMeshCache.indices.data(),
+                    static_cast<size_t>(indexDataSize));
+            }
+            frame.meshGeneration = worldMeshCache.geometryGeneration;
         }
         if (!uiVertices.empty()) {
             if (uiVertices.size() > std::numeric_limits<uint32_t>::max()) {
@@ -1802,7 +1814,7 @@ struct VulkanRenderer::Impl {
             ensureUiVertexBuffer(frame, uiDataSize);
             std::memcpy(frame.mappedUiVertices, uiVertices.data(), static_cast<size_t>(uiDataSize));
         }
-        ensureOcclusionQueries(frame, static_cast<uint32_t>(chunkDrawRanges.size()));
+        ensureOcclusionQueries(frame, static_cast<uint32_t>(worldMeshCache.visibleRanges.size()));
 
         uint32_t imageIndex = 0;
         const VkResult acquireResult = vkAcquireNextImageKHR(
@@ -1821,7 +1833,11 @@ struct VulkanRenderer::Impl {
         }
         imagesInFlight[imageIndex] = frame.inFlight;
         recordCommandBuffer(
-            frame, imageIndex, viewProjection, camera, cameraUnderwater, chunkDrawRanges, uiVertices);
+            frame, imageIndex, viewProjection, camera, cameraUnderwater,
+            worldMeshCache.visibleRanges, uiVertices);
+        const float cpuDrawMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - frameStart).count();
+        updateWindowTitle(stats, world, frameTimeMs, cpuDrawMs, collectMs);
 
         checkVk(vkResetFences(device, 1, &frame.inFlight), "Resetting frame fence");
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
