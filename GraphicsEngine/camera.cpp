@@ -40,7 +40,7 @@ void Camera::updateMouseLook(const sf::Vector2i& mousePos, const sf::Vector2i& c
     float deltaY = mousePos.y - center.y;
     
     yaw += deltaX * 0.2f;
-    pitch += deltaY * 0.2f;
+    pitch -= deltaY * 0.2f;
     
     if (pitch > 89.0f) pitch = 89.0f;
     if (pitch < -89.0f) pitch = -89.0f;
